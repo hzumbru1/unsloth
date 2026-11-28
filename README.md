@@ -1,3 +1,12 @@
+> [!WARNING]
+> **Work in progress — not ready for prime time.** This is a personal
+> development fork carrying experimental desktop remote pairing for Unsloth
+> Studio. It is unreleased, unsupported, and partly unverified (the native
+> desktop build was never compiled here). It is not affiliated with or
+> endorsed by Unsloth AI. See [WIP.md](WIP.md) before you run anything, and use
+> [upstream](https://github.com/unslothai/unsloth) if you want a working
+> product.
+
 <h1 align="center" style="margin:0;">
   <a href="https://unsloth.ai/docs#gh-light-mode-only"><img alt="Unsloth logo" src="https://raw.githubusercontent.com/unslothai/unsloth/main/images/unsloth%20logo%20black%20text.png" height="76" style="max-width:100%;"></a>
   <a href="https://unsloth.ai/docs#gh-dark-mode-only"><img alt="Unsloth logo" src="https://raw.githubusercontent.com/unslothai/unsloth/main/images/unsloth%20logo%20white%20text.png" height="76" style="max-width:100%;"></a>

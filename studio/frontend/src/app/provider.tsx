@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+// Modified 2026-11-27: render explicit retry, sign-in, and local recovery for a failed remote hub.
 
 import { AppReadinessBoundary } from "@/components/app-readiness";
 import { LlamaUpdateBanner } from "@/components/llama-update-banner";
@@ -792,6 +793,7 @@ function TauriWrapper({ children }: { children: ReactNode }) {
     approveElevation,
     copyDiagnostics,
     startRepair,
+    remoteRecovery,
   } = useTauriBackend();
 
   // Manual repair reruns the installer so a CPU-only venv is rebuilt; via ref since startRepair churns.
@@ -1114,6 +1116,7 @@ function TauriWrapper({ children }: { children: ReactNode }) {
             onApproveElevation={approveElevation}
             onStartServer={retry}
             onCopyDiagnostics={copyDiagnostics}
+            remoteRecovery={remoteRecovery}
           />
         </div>
       )}
