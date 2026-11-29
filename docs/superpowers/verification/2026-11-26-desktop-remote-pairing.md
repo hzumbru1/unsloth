@@ -528,7 +528,11 @@ Not claimed:
   fanned out to subscribers is the follow-up if that matters.
 - `unsupported` is sticky for the page's lifetime; an older hub is never retried
   until reload.
-- Threads beyond the 50-id cap only receive the 4 s fallback.
+- The 50-id cap is client-side only. Above it the stream sends nothing, and the
+  fallback `GET /api/chat/revision` also rejects more than 50 ids, so more than 50
+  watched threads would update not at all today. It is unreachable with the
+  current watch sites (the open chat plus the global sidebar watch), but it is a
+  real ceiling rather than a fallback.
 - A stream whose promise never settles leaves the watcher idle; the interval
   still polls.
 - No live two-device run was performed.
