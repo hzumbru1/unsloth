@@ -26,8 +26,9 @@ anything.
 ## Status
 
 - Frontend suite: 17,808 passing, 0 failing, 11 skipped.
-- Native Rust/Tauri: **not compiled yet** on the development machine (toolchain
-  incomplete), so treat the native path as unreviewed by execution.
+- Rust: compiles, 756 unit tests pass, and a debug Tauri build produces a
+  runnable binary. **Not runtime-verified**: no live webview CSP run and no
+  two-machine session.
 - Cross-device terminal or computer execution is **not implemented**. This slice
   stops at plain chat.
 

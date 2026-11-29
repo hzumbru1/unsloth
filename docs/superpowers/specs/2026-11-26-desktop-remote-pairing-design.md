@@ -1,7 +1,7 @@
 # Desktop remote pairing — design
 
-**Status:** implemented; automated and isolated-backend verification recorded, native desktop
-build unverified
+**Status:** implemented; automated, isolated-backend, and native
+compile/unit verification recorded; live desktop runtime unverified
 **Date:** 2026-11-26
 **Verification:** `docs/superpowers/verification/2026-11-26-desktop-remote-pairing.md`
 (2026-11-28)
