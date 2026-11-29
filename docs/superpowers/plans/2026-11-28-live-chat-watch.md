@@ -200,6 +200,7 @@ test("stops when the signal aborts", async () => { ... });
   - **Cap:** at most 50 ids per request; the server returns 400 above that, which is not "unsupported". Truncate deterministically and keep the sidebar's empty set as the global watch.
   - **Liveness:** the server sends no data on an unchanged chat and only a keepalive comment after 15 s, and `readSseJsonEvents` drops comment frames. Pass a stall timeout comfortably above 15 s (45 s) so a silently dead socket becomes `"closed"` and the interval takes over, rather than hanging or flapping on a healthy idle stream.
   - **Seeding:** attach with the last known revision when there is one, so an unchanged attach stays silent; start at `0`, never `-1`.
+  - **Two-line hardening in `chat-watch-api.ts`:** cancel the response body on any non-ok status (not only 404/405), and guard `iterator.return()` with `.catch(() => undefined)` so a rejection there cannot mask the result.
 - [ ] **Step 4: Pass** — run `tests/remote-history-sync.test.ts`, `tests/live-chat-watch.test.ts`, `tests/sidebar-server-paging.test.ts`, `tests/sidebar-row-pages-races.test.ts`.
 - [ ] **Step 5: Commit** — `git commit -m "feat(chat): trigger sync on pushed revisions"`.
 
@@ -213,6 +214,7 @@ test("stops when the signal aborts", async () => { ... });
 
 - [ ] **Step 1: Write the failing tests** — hidden → abort; visible → resubscribe with the last revision seen; reconnect does not duplicate a change already applied.
 - [ ] **Step 2: Implement** — reuse the existing `visibilitychange` handler; pass the last frame's `revision` as `after`.
+  - **No tight loop.** The watch's fetch catch is deliberately broad, so a persistent misconfiguration (bad origin, account transition) also returns `"closed"`. Reconnect on a backoff (start ~15 s, double to a minute) and reset it on a received frame; never reopen immediately after `"closed"`, and never reopen after an abort caused by hiding or `detach()`.
 - [ ] **Step 3: Pass and commit** — `git commit -m "fix(chat): pause the watch while hidden and resume from the cursor"`.
 
 ---
