@@ -1,4 +1,4 @@
-﻿# Live Chat Watch Implementation Plan
+# Live Chat Watch Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
@@ -217,7 +217,7 @@ Absorbs the Task 5 review:
 
 1. **Stall abort leaves "attached" state (Important).** The 45 s timer aborts the stream, and both settle handlers bail on `!alive()` before clearing the stall and the controller, so `controller` stays non-null and the stall handle is never cleared. Clear both outside that early return (a generation-checked `finally`), and route every stop through one function that clears the stall, nulls the controller, and bumps the generation.
 2. **Hidden tabs keep the stream (Important).** `poll()` calls `ensureWatch()` before `sync.poll()`'s visibility guard, so a hidden tab keeps its SSE open and `start()` can open one while hidden. On `visibilitychange` to hidden: stop the watch (and clear the stall). On visible: reattach with `watchCursor`.
-3. **Tell apart why a stream ended.** "closed" from a network error and "closed" from an abort we caused look identical. Record a per-generation `abortedByUs` flag (hide, detach, id change) and reconnect only when it is false.
+3. **Tell apart why a stream ended.** "closed" from a network error and "closed" from an abort we caused look identical. The single teardown bumps a generation; a settle whose generation is stale is ignored, and only a non-intentional settle schedules a retry. (No separate reason flag: the generation counter is the mechanism, and a flag that is never read is worse than none.)
 4. **Backoff.** Start 15 s, double to 60 s, reset on a received frame; clear it in `detach`; never arm it when `watchUnsupported` is set; never reopen synchronously from the settle handler.
 5. **Two hardening lines in `chat-watch-api.ts`:** cancel the body on any non-ok status, and `await iterator.return?.(undefined).catch(() => undefined)`.
 6. **Close the Task 5 test gaps** (each was mutation-verified as invisible): a frame arriving after `detach()` must not poll; an interval tick with a live stream must not add an attach; `clearStall` runs on detach and close; `armStall` runs per frame; the own-write subscription receives `sync.noteOwnWrite`; hide â†’ signal aborted, stall cleared, no reconnect scheduled; visible â†’ resubscribe with `after` equal to the last frame revision.
@@ -237,4 +237,3 @@ Absorbs the Task 5 review:
 
 - [x] **Step 1: Note the endpoint, its POST verb and why, the fallback, the measured first-frame latency, and the per-watcher read rate.** State 750 ms (the code's interval), and say GET is "not served" rather than "405": with the frontend mounted the SPA catch-all answers 404. Name the shared-poller follow-up if the read rate matters.
 - [x] **Step 2: Commit** â€” `git commit -m "docs: record the live chat watch"`.
-
