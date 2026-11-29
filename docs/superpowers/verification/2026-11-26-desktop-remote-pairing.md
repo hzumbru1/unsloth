@@ -1,7 +1,7 @@
-# Desktop remote pairing — verification
+# Desktop remote pairing â€” verification
 
 **Date:** 2026-11-28
-**Scope:** Task 6 of the desktop remote-pairing slice (Tasks 1–5 implementation)
+**Scope:** Task 6 of the desktop remote-pairing slice (Tasks 1â€“5 implementation)
 **Spec:** `docs/superpowers/specs/2026-11-26-desktop-remote-pairing-design.md`
 **Verdict:** pass with limitations. The automated slice checks and an isolated
 two-Studio backend smoke pass. The native Rust code now compiles and its 756
@@ -106,7 +106,7 @@ tests, 17,494 passed, 40 failed, 11 skipped, 379.6 s.
 Output: `task-6-full-frontend.log`.
 
 A Vite WebSocket error (`Port 24678 is already in use`) appeared during the run.
-The runner then reported long 60–120 s module-load waits in several Vite-rendered
+The runner then reported long 60â€“120 s module-load waits in several Vite-rendered
 suites. Every failing file was re-run alone, serially:
 
 | File (run alone) | Result alone | Run A failures |
@@ -181,7 +181,7 @@ Observed: exit 0, TypeScript 7.0.2, no compiler errors. Final output:
 npm.cmd run build
 ```
 
-Observed: exit 0, Vite/Rolldown bundle emitted, `✓ built in 8.34s`, only the
+Observed: exit 0, Vite/Rolldown bundle emitted, `âœ“ built in 8.34s`, only the
 existing chunk-size warnings. Output: `task-6-build-final.log`.
 
 ### ESLint (review aid, not a gate)
@@ -312,7 +312,7 @@ packaged-desktop, or live desktop behavior is claimed as verified.
 
 ## Deferred minor findings
 
-Recorded during Tasks 1–5 in `.superpowers/sdd/2026-11-26-desktop-remote-pairing/progress.md`.
+Recorded during Tasks 1â€“5 in `.superpowers/sdd/2026-11-26-desktop-remote-pairing/progress.md`.
 Status is as of this verification.
 
 Open at final review:
@@ -500,24 +500,32 @@ execution: it reduces the lag between two devices viewing one chat.
   because Quick Tunnels buffer a GET stream until it closes; GET is not served.
 - The server reads the existing revision counters every 750 ms per open watcher,
   emits a baseline snapshot when the client's cursor is ahead (a reset database),
-  raises 400 above 50 thread ids, requires a session, and pins the request's
-  account before streaming for managed-account installs.
+  raises 400 above 50 thread ids, requires a session, pins the request's account
+  before streaming for managed-account installs (covered by a test that forces a
+  non-owner account), and serves at most 16 concurrent watch streams per process,
+  answering 429 above that. The keepalive interval is a server dependency, not a
+  request parameter.
 - The frontend subscribes, uses each frame only to run the existing
   `sync.poll()`, adopts `frame.revision` verbatim (it can go backwards), caps the
-  watched set at 50, aborts after a 45 s stall, pauses while the tab is hidden and
-  resumes from the last revision, and reconnects with 15/30/60 s backoff.
+  watched set at 50, pauses while the tab is hidden and resumes from the last
+  revision, and reconnects with 15/30/60 s backoff. Liveness is measured by the
+  SSE reader, so a keepalive resets the 45 s deadline: only 45 s with no bytes at
+  all ends a stream.
 - The 4 s revision poll and `GET /api/chat/revision` remain as the fallback, and
   the sync engine's own-write suppression is untouched.
 
 Evidence:
 
 - Backend: `pytest` on the watch, chat-history, route-prefix, SSE-header, route
-  import and tunnel suites: 133 passed.
+  import and tunnel suites: 136 passed.
 - Frontend: full suite 17,850 tests, 17,839 passed, 0 failed, 11 skipped.
 - Typecheck and production build pass; ESLint is clean on the touched files.
 - Review found and fixed: a GET stream would have failed over a tunnel; a stall
   abort left the controller set so reconnect never fired; hidden tabs kept the
-  stream open; two teardown guards were unpinned by mutation.
+  stream open; an idle chat reconnected roughly once a minute because the liveness
+  timer could not see keepalive bytes; the managed-account pinning branch had no
+  test; concurrent streams were unbounded; and two teardown guards were unpinned
+  by mutation.
 
 Not claimed:
 
@@ -536,4 +544,3 @@ Not claimed:
 - A stream whose promise never settles leaves the watcher idle; the interval
   still polls.
 - No live two-device run was performed.
-
