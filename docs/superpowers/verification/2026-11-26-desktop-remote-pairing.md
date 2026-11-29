@@ -510,7 +510,8 @@ execution: it reduces the lag between two devices viewing one chat.
   watched set at 50, pauses while the tab is hidden and resumes from the last
   revision, and reconnects with 15/30/60 s backoff. Liveness is measured by the
   SSE reader, so a keepalive resets the 45 s deadline: only 45 s with no bytes at
-  all ends a stream.
+  all ends a stream. The same 45 s bounds the wait for response headers, so a
+  proxy that accepts a connection and never answers reconnects instead of hanging.
 - The 4 s revision poll and `GET /api/chat/revision` remain as the fallback, and
   the sync engine's own-write suppression is untouched.
 
@@ -518,7 +519,7 @@ Evidence:
 
 - Backend: `pytest` on the watch, chat-history, route-prefix, SSE-header, route
   import and tunnel suites: 136 passed.
-- Frontend: full suite 17,850 tests, 17,839 passed, 0 failed, 11 skipped.
+- Frontend: full suite 17,853 tests, 17,842 passed, 0 failed, 11 skipped.
 - Typecheck and production build pass; ESLint is clean on the touched files.
 - Review found and fixed: a GET stream would have failed over a tunnel; a stall
   abort left the controller set so reconnect never fired; hidden tabs kept the
