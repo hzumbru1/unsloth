@@ -1,7 +1,7 @@
-# Desktop remote pairing â€” verification
+# Desktop remote pairing — verification
 
 **Date:** 2026-11-28
-**Scope:** Task 6 of the desktop remote-pairing slice (Tasks 1â€“5 implementation)
+**Scope:** Task 6 of the desktop remote-pairing slice (Tasks 1–5 implementation)
 **Spec:** `docs/superpowers/specs/2026-11-26-desktop-remote-pairing-design.md`
 **Verdict:** pass with limitations. The automated slice checks and an isolated
 two-Studio backend smoke pass. The native Rust code now compiles and its 756
@@ -106,7 +106,7 @@ tests, 17,494 passed, 40 failed, 11 skipped, 379.6 s.
 Output: `task-6-full-frontend.log`.
 
 A Vite WebSocket error (`Port 24678 is already in use`) appeared during the run.
-The runner then reported long 60â€“120 s module-load waits in several Vite-rendered
+The runner then reported long 60–120 s module-load waits in several Vite-rendered
 suites. Every failing file was re-run alone, serially:
 
 | File (run alone) | Result alone | Run A failures |
@@ -181,7 +181,7 @@ Observed: exit 0, TypeScript 7.0.2, no compiler errors. Final output:
 npm.cmd run build
 ```
 
-Observed: exit 0, Vite/Rolldown bundle emitted, `âœ“ built in 8.34s`, only the
+Observed: exit 0, Vite/Rolldown bundle emitted, `✓ built in 8.34s`, only the
 existing chunk-size warnings. Output: `task-6-build-final.log`.
 
 ### ESLint (review aid, not a gate)
@@ -312,7 +312,7 @@ packaged-desktop, or live desktop behavior is claimed as verified.
 
 ## Deferred minor findings
 
-Recorded during Tasks 1â€“5 in `.superpowers/sdd/2026-11-26-desktop-remote-pairing/progress.md`.
+Recorded during Tasks 1–5 in `.superpowers/sdd/2026-11-26-desktop-remote-pairing/progress.md`.
 Status is as of this verification.
 
 Open at final review:
