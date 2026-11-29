@@ -12,9 +12,9 @@
 
 ## Verified interfaces (checked against the indexed tree, 2026-11-29)
 
-- `GET /api/chat/revision` â†’ `chat_history_revision(thread_id: list[str] = Query(alias="threadId"), current_subject: str = Depends(get_current_subject))` at `studio/backend/routes/chat_history.py:954-965`; returns `ChatHistoryRevisionResponse { revision: int; threads: dict[str, int] }` (`:948-950`); more than `_REVISION_THREADS_MAX = 50` ids raises **400** (`:945`, `:959-963`).
+- `GET /api/chat/revision` → `chat_history_revision(thread_id: list[str] = Query(alias="threadId"), current_subject: str = Depends(get_current_subject))` at `studio/backend/routes/chat_history.py:954-965`; returns `ChatHistoryRevisionResponse { revision: int; threads: dict[str, int] }` (`:948-950`); more than `_REVISION_THREADS_MAX = 50` ids raises **400** (`:945`, `:959-963`).
 - `get_chat_history_revisions(thread_ids) -> tuple[int, dict[str, int]]` at `storage/studio_db.py:2810-2826`.
-- SSE pattern to copy: `chat_generation_events` at `routes/chat_generation_runs.py:497-579` â€” it captures `current_account()` before returning the response and wraps blocking reads in `run_as(account, ...)` when `installation_has_managed_accounts()`, because `run_in_executor` does not copy context vars.
+- SSE pattern to copy: `chat_generation_events` at `routes/chat_generation_runs.py:497-579` — it captures `current_account()` before returning the response and wraps blocking reads in `run_as(account, ...)` when `installation_has_managed_accounts()`, because `run_in_executor` does not copy context vars.
 - Frontend revision type: `RemoteHistoryRevision { revision: number; threads: Record<string, number> }` at `utils/remote-history-sync.ts:6-9`.
 - `getChatHistoryRevision(threadIds, signal?)` at `api/chat-api.ts:1169-1182` returns `null` on 404/405 (older server), and is the feature-detection pattern to follow.
 - `watchRemoteHistory` at `utils/remote-history-watch.ts:67-86`; `start()` (`:38-64`) sets `timer = setInterval(poll, REMOTE_HISTORY_POLL_MS)`, subscribes `subscribeOwnChatHistoryWrites(current.noteOwnWrite)`, and handles `visibilitychange`.
@@ -53,7 +53,7 @@
 
 **Interfaces:**
 - Consumes: `get_chat_history_revisions(thread_ids: list[str]) -> tuple[int, dict[str, int]]`; `_REVISION_THREADS_MAX` from `routes/chat_history.py`; `get_current_subject`; `current_account`, `run_as`, `installation_has_managed_accounts` as used by `chat_generation_events`.
-- Produces: `POST /api/chat/watch?threadId=<id>&after=<int>` â†’ `text/event-stream`, frame
+- Produces: `POST /api/chat/watch?threadId=<id>&after=<int>` → `text/event-stream`, frame
   `data: {"revision": <int>, "threads": {"<id>": <int>}}`, and
   `chat_watch_frames(thread_ids, after, *, read_revisions, poll_ms=750, keepalive_ms=15000)`.
 
@@ -70,7 +70,7 @@ def test_watch_emits_a_frame_after_a_write(tmp_path):
 
 - [x] **Step 2: Run it, expect failure**
 
-`pytest studio/backend/tests/test_chat_watch.py -k watch_emits -v` â†’ import error.
+`pytest studio/backend/tests/test_chat_watch.py -k watch_emits -v` → import error.
 
 - [x] **Step 3: Implement**
 
@@ -99,15 +99,15 @@ git commit -m "feat(chat): stream revision changes"
 
 ```python
 def test_watch_is_post_only(client): ...          # GET returns 405; POST with a finite stub streams
-def test_watch_rejects_unauthenticated(client): ...  # POST, no session â†’ 401 before the body starts
-def test_watch_rejects_more_than_50_thread_ids(client): ...  # POST â†’ 400, same body shape as /api/chat/revision
-def test_watch_emits_a_baseline_when_after_is_ahead(): ...  # revision < after â†’ one snapshot frame, then silence
+def test_watch_rejects_unauthenticated(client): ...  # POST, no session → 401 before the body starts
+def test_watch_rejects_more_than_50_thread_ids(client): ...  # POST → 400, same body shape as /api/chat/revision
+def test_watch_emits_a_baseline_when_after_is_ahead(): ...  # revision < after → one snapshot frame, then silence
 async def test_watch_keeps_alive_without_changes(): ...  # generator with keepalive_ms=20 starts with ":"
 ```
 
 For route-level tests that must observe a stream, pass a short finite iterator through a dependency override (or `client.stream(...)` and close after the first frame); `client.get("/api/chat/watch")` would block forever on the real generator. 401 and 400 raise before the response starts and are safe.
 
-- [x] **Step 2: Run, expect failure** â€” the verb test fails immediately; the keepalive test needs the injected interval to exist.
+- [x] **Step 2: Run, expect failure** — the verb test fails immediately; the keepalive test needs the injected interval to exist.
 
 - [x] **Step 3: Implement**
   - Change the decorator to `@router.post("/watch")`; do not register GET.
@@ -141,9 +141,9 @@ git commit -m "test(chat): pin one frame per change and the cursor cases"
 
 Absorbs the Task 2 review:
 
-1. **The missing case (Important).** `test_watch_baseline_then_a_later_write_emits_again`: scripted reads `(50, â€¦)`, `(50, â€¦)`, `(60, â€¦)` with `after=100`; assert frames are exactly `50` then `60` and that only three reads happened. Do **not** use the quiet-window helper â€” cancelling the `anext` closes the generator.
+1. **The missing case (Important).** `test_watch_baseline_then_a_later_write_emits_again`: scripted reads `(50, …)`, `(50, …)`, `(60, …)` with `after=100`; assert frames are exactly `50` then `60` and that only three reads happened. Do **not** use the quiet-window helper — cancelling the `anext` closes the generator.
 2. **Two watchers.** Two generators over the same ids, one scripted write, both yield the new revision. This is the regression guard against module-level cursor state.
-3. **keepalive validation.** `POST keepalive_ms=0` and `-5` â†’ 422, with the generator stub never called.
+3. **keepalive validation.** `POST keepalive_ms=0` and `-5` → 422, with the generator stub never called.
 4. **End-to-end wiring.** One route test with the real generator: `POST ?after=<seeded revision + 1>` yields exactly one frame and the client closes.
 5. **Cleanup.** Delete the unused `_take_first` helper. Either delete the `first_read`/`baseline` locals as dead (the general `revision != after` rule already covers the case) or keep them with a test that fails without them; prefer deleting.
 
@@ -177,9 +177,9 @@ test("forwards each frame and reports unsupported on 404", async () => { ... });
 test("stops when the signal aborts", async () => { ... });
 ```
 
-- [x] **Step 2: Run, expect failure** â€” `node --experimental-strip-types --test tests/live-chat-watch.test.ts`.
-- [x] **Step 3: Implement** â€” `POST` `/api/chat/watch` with one `threadId` per id and `after`; `authFetch` with `method: "POST"`, `accept: text/event-stream` and an empty JSON body; 404/405 â†’ `"unsupported"`; iterate frames; return `"closed"` when the body ends.
-- [x] **Step 4: Pass and commit** â€” `git commit -m "feat(chat): watch revision changes over SSE"`.
+- [x] **Step 2: Run, expect failure** — `node --experimental-strip-types --test tests/live-chat-watch.test.ts`.
+- [x] **Step 3: Implement** — `POST` `/api/chat/watch` with one `threadId` per id and `after`; `authFetch` with `method: "POST"`, `accept: text/event-stream` and an empty JSON body; 404/405 → `"unsupported"`; iterate frames; return `"closed"` when the body ends.
+- [x] **Step 4: Pass and commit** — `git commit -m "feat(chat): watch revision changes over SSE"`.
 
 ---
 
@@ -193,16 +193,16 @@ test("stops when the signal aborts", async () => { ... });
 - Consumes: `watchChatRevisions` (Task 4) and the module's existing `sync`, `start()`, `detach`.
 - Produces: `start(sync)` opens the watch for the current thread ids and calls `sync.poll()` on each frame; on `"closed"`/error it keeps the interval; on `"unsupported"` it stops trying. `detach()` aborts the stream.
 
-- [x] **Step 1: Write the failing tests** â€” a frame causes exactly one `poll()`; a closed stream leaves the interval running; an unsupported endpoint stops retrying.
+- [x] **Step 1: Write the failing tests** — a frame causes exactly one `poll()`; a closed stream leaves the interval running; an unsupported endpoint stops retrying.
 - [x] **Step 2: Run, expect failure.**
 - [x] **Step 3: Implement.** Keep `sync.noteOwnWrite` wiring and `sync.poll` untouched; the stream is a trigger, not a replacement. Rebuild the watch subscription when the watched thread ids change (the engine recomputes ids per poll, so pass a getter and resubscribe on change).
-  - **Cursor rule:** adopt `frame.revision` verbatim, even when it is *lower* than the previous cursor (a reset database emits one snapshot below the client's cursor, then idles). Never `max(previous, frame.revision)` â€” that would re-send an ahead cursor on every reconnect. Always use the global `revision`, never a per-thread value.
+  - **Cursor rule:** adopt `frame.revision` verbatim, even when it is *lower* than the previous cursor (a reset database emits one snapshot below the client's cursor, then idles). Never `max(previous, frame.revision)` — that would re-send an ahead cursor on every reconnect. Always use the global `revision`, never a per-thread value.
   - **Cap:** at most 50 ids per request; the server returns 400 above that, which is not "unsupported". Truncate deterministically and keep the sidebar's empty set as the global watch.
   - **Liveness:** the server sends no data on an unchanged chat and only a keepalive comment after 15 s, and `readSseJsonEvents` drops comment frames. Pass a stall timeout comfortably above 15 s (45 s) so a silently dead socket becomes `"closed"` and the interval takes over, rather than hanging or flapping on a healthy idle stream.
   - **Seeding:** attach with the last known revision when there is one, so an unchanged attach stays silent; start at `0`, never `-1`.
   - **Two-line hardening in `chat-watch-api.ts`:** cancel the response body on any non-ok status (not only 404/405), and guard `iterator.return()` with `.catch(() => undefined)` so a rejection there cannot mask the result.
-- [x] **Step 4: Pass** â€” run `tests/remote-history-sync.test.ts`, `tests/live-chat-watch.test.ts`, `tests/sidebar-server-paging.test.ts`, `tests/sidebar-row-pages-races.test.ts`.
-- [x] **Step 5: Commit** â€” `git commit -m "feat(chat): trigger sync on pushed revisions"`.
+- [x] **Step 4: Pass** — run `tests/remote-history-sync.test.ts`, `tests/live-chat-watch.test.ts`, `tests/sidebar-server-paging.test.ts`, `tests/sidebar-row-pages-races.test.ts`.
+- [x] **Step 5: Commit** — `git commit -m "feat(chat): trigger sync on pushed revisions"`.
 
 ---
 
@@ -215,17 +215,17 @@ test("stops when the signal aborts", async () => { ... });
 
 Absorbs the Task 5 review:
 
-1. **Stall abort leaves "attached" state (Important).** The 45 s timer aborts the stream, and both settle handlers bail on `!alive()` before clearing the stall and the controller, so `controller` stays non-null and the stall handle is never cleared. Clear both outside that early return (a generation-checked `finally`), and route every stop through one function that clears the stall, nulls the controller, and bumps the generation.
+1. **Stall abort state (Important, fixed historically by this task).** The original watch-level 45 s timer aborted the stream, and the settle handlers bailed on `!alive()` before clearing state, leaving the module "attached". The final design moved liveness into the SSE reader (`readSseJsonEvents(body, 45_000)`), so keepalive bytes reset it and no watch-level timer exists; teardown stays generation-checked.
 2. **Hidden tabs keep the stream (Important).** `poll()` calls `ensureWatch()` before `sync.poll()`'s visibility guard, so a hidden tab keeps its SSE open and `start()` can open one while hidden. On `visibilitychange` to hidden: stop the watch (and clear the stall). On visible: reattach with `watchCursor`.
 3. **Tell apart why a stream ended.** "closed" from a network error and "closed" from an abort we caused look identical. The single teardown bumps a generation; a settle whose generation is stale is ignored, and only a non-intentional settle schedules a retry. (No separate reason flag: the generation counter is the mechanism, and a flag that is never read is worse than none.)
 4. **Backoff.** Start 15 s, double to 60 s, reset on a received frame; clear it in `detach`; never arm it when `watchUnsupported` is set; never reopen synchronously from the settle handler.
 5. **Two hardening lines in `chat-watch-api.ts`:** cancel the body on any non-ok status, and `await iterator.return?.(undefined).catch(() => undefined)`.
-6. **Close the Task 5 test gaps** (each was mutation-verified as invisible): a frame arriving after `detach()` must not poll; an interval tick with a live stream must not add an attach; `clearStall` runs on detach and close; `armStall` runs per frame; the own-write subscription receives `sync.noteOwnWrite`; hide â†’ signal aborted, stall cleared, no reconnect scheduled; visible â†’ resubscribe with `after` equal to the last frame revision.
+6. **Close the Task 5 test gaps** (each was mutation-verified as invisible): a frame arriving after `detach()` must not poll; an interval tick with a live stream must not add an attach; the reader stall is 45 s and keepalive-only chunks keep the stream alive; the own-write subscription receives `sync.noteOwnWrite`; hide → signal aborted, no reconnect scheduled; visible → resubscribe with `after` equal to the last frame revision.
 
 - [x] **Step 1: Write the failing tests above** (the hidden case needs `visibilityState = "hidden"`).
-- [x] **Step 2: Implement 1â€“5, keeping one poll per frame and the single-flight property.**
-- [x] **Step 3: Pass** â€” `tests/live-chat-watch.test.ts`, `tests/remote-history-sync.test.ts`, `tests/sidebar-server-paging.test.ts`, `tests/sidebar-row-pages-races.test.ts`, plus typecheck.
-- [x] **Step 4: Commit** â€” `git commit -m "fix(chat): pause the watch while hidden and resume from the cursor"`.
+- [x] **Step 2: Implement 1–5, keeping one poll per frame and the single-flight property.**
+- [x] **Step 3: Pass** — `tests/live-chat-watch.test.ts`, `tests/remote-history-sync.test.ts`, `tests/sidebar-server-paging.test.ts`, `tests/sidebar-row-pages-races.test.ts`, plus typecheck.
+- [x] **Step 4: Commit** — `git commit -m "fix(chat): pause the watch while hidden and resume from the cursor"`.
 
 ---
 
@@ -236,4 +236,4 @@ Absorbs the Task 5 review:
 - Modify: this plan (tick boxes)
 
 - [x] **Step 1: Note the endpoint, its POST verb and why, the fallback, the design latency (750 ms poll plus one fetch, marked unmeasured), and the per-watcher read rate.** State 750 ms (the code's interval), and say GET is "not served" rather than "405": with the frontend mounted the SPA catch-all answers 404. Name the shared-poller follow-up if the read rate matters.
-- [x] **Step 2: Commit** â€” `git commit -m "docs: record the live chat watch"`.
+- [x] **Step 2: Commit** — `git commit -m "docs: record the live chat watch"`.
