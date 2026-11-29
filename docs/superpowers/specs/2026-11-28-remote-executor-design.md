@@ -1,0 +1,441 @@
+# Remote executor — design
+
+**Date:** 2026-11-28
+**Status:** proposed; not approved, not implemented
+**Builds on:** `2026-11-26-desktop-remote-pairing-design.md` (pairing, profiles,
+verified hub origins, plain-chat boundary) and the mesh node inventory.
+
+## Intent
+
+The user runs Studio on more than one computer they own — a laptop and a Mac,
+say — and wants one chat history, one interface, and the ability to have the
+assistant run commands on **whichever of those machines the chat is pointed at**.
+Chats live in one place; execution happens somewhere else.
+
+This is the missing half of the pairing slice. That slice deliberately stopped at
+plain model chat and stripped every execution field, because there was no
+authority model for a remote machine running tools. This design supplies one.
+
+Functionally this is the Open WebUI + Tether combination the user asked for.
+**No Open WebUI or Tether code, protocol, or design is used.** The protocol here
+is new and documented in this repo.
+
+## Goals
+
+- One home for chat history: the hub owns threads and messages; every device
+  reads and writes the same list.
+- On first run, the user declares the machine's role: main (chat home) or node
+  (portable/secondary), changeable later without moving chats.
+- A per-chat execution target: *no executor* (plain chat), this laptop, the Mac,
+  or any other paired node.
+- Same chat, same composer, same history regardless of which machine executes.
+- Three execution tiers the user chooses, with a user-selected default per node.
+- Execution runs as the same OS user on the target, using Studio's existing tool
+  runtime and sandbox.
+- A node accepts work only from a hub it was explicitly paired with, under a
+  grant revocable **on the node itself**.
+- No silent fallback: an unreachable node blocks that action with a visible
+  error; it never runs somewhere else.
+- **Two devices can watch and drive one chat at the same time**: a message or a
+  tool result on the laptop appears on the Mac without a refresh, and either
+  device can send or approve.
+- **Files move between machines**: attach a local file to a chat that runs on
+  another node, and bring produced files back.
+- **A chat belongs to a project**: a working folder and a project instructions
+  file on its target, remembered across sessions.
+- **Runs outlive the window**: closing the client does not kill a command; reopen
+  and reattach, or get told when it finished.
+- **Tools that exist only on the target** (MCP servers, skills) appear only for
+  chats targeting that machine.
+
+## Non-goals
+
+- Chat migration between hubs, or multi-master chat replication.
+- Automatic node discovery, tunnel provisioning, or installing a node for the
+  user.
+- Cross-account execution: only the installation owner's own machines.
+- Model-driven execution on the **client** laptop through a hub that has not been
+  granted it (the current client-side strip stays).
+- Cloud execution, containers, or a hosted sandbox.
+- Mobile.
+
+## Anti-goals
+
+A design that fails even if it works:
+
+- a compromised hub obtaining shell on a node from an existing grant;
+- the chat UI reporting success for a command that failed on the node;
+- a target silently changing between the request and the execution;
+- a "full access" tier that can delete user data;
+- two machines fighting over one chat's history.
+
+## Constraints
+
+- Studio on the target machine stays open; the node runs inside that process.
+  No second binary to install.
+- New modules are MIT-0; the combined Studio fork remains AGPL-3.0-only.
+- Nodes may sit behind NAT; the node initiates the connection outward.
+- The existing client-side plain-chat guard must not be weakened for chats whose
+  target is not the client's own machine.
+
+## Current state this builds on
+
+- **Pairing:** profiles, profile-scoped sessions, verified hub origins, native
+  CSP mirror, hydration-gated startup, explicit recovery.
+- **Mesh:** passive external connections, health endpoints, a node DB, and
+  managed Studio registration with an install identity.
+- **Tools and policy:** `permission_mode` (`ask`, `auto`, `off`, `full`),
+  `sandbox_level` (`high`, `low`, `off`), `require_tool_access`, owner-only full
+  access, and per-call confirmation UI.
+- **Chats:** server-owned history (`/api/chat/...`), with the webview keeping a
+  cache.
+
+## Approaches considered
+
+### A. Execution follows the chat's host
+
+A chat hosted on the Mac runs tools on the Mac. Simple, reuses everything, no
+new component. Rejected: it cannot do what the user asked — run a command on the
+Mac from a chat that lives on the hub, or run one on the laptop from that same
+chat.
+
+### B. Executor nodes (chosen)
+
+Each machine runs a node capability inside Studio. The hub brokers tool calls to
+the chat's selected node over an authenticated, node-initiated channel. Nodes
+advertise capabilities and enforce their own permission tier. Chats stay in one
+home.
+
+Cost: a new transport, a node identity, and a second policy enforcement point.
+That is accepted because it is the only shape that gives one history with many
+execution targets.
+
+### C. Terminal as an explicit session
+
+A shell panel attached to a machine that the user drives, with the chat reading
+output. Cheapest and safest, but the assistant does not act; rejected for the
+same reason as A.
+
+## Architecture
+
+### Install-time role
+
+On first run, before anything else, the user picks what this machine is:
+
+- **Main machine** — hosts chats, models, and the chat home. It is the hub other
+  devices pair with.
+- **Node (portable/secondary)** — a client of a main machine. Setup asks for the
+  hub's address and sign-in, and the app opens on that hub's chats.
+
+The choice sets defaults, not a life sentence:
+
+- It is stored with the install identity and changeable later in Settings.
+- Changing role never moves chats. A machine that becomes the main starts with an
+  empty home; a machine that becomes a node keeps its old local chats visible
+  only in Local mode, which remains a separate store. This is the "no chat
+  migration" non-goal applied to roles.
+- A node keeps Local mode available, so a portable machine still works with no
+  hub reachable — but that is a different chat list, by design, and the pairing
+  recovery screen is what appears when the hub is simply down.
+- **Role does not grant execution.** Being the main machine does not make it an
+  executor for other chats, and being a node does not make it one either.
+  Execution is a separate per-machine switch, off by default.
+- The main machine executes its own local chats with the normal local tools, as
+  it always has.
+
+### Components
+
+- **Hub** — the Studio instance that hosts chats and models. Brokers tool calls.
+- **Node** — a Studio instance with execution enabled. Registers with a hub,
+  advertises capabilities, accepts tool calls, enforces policy, writes an audit
+  log.
+- **Grant** — a user-approved pairing between one node and one hub. Created on
+  the node (the node shows a code the hub must present), revocable from either
+  side, and required for every call.
+- **Target** — a per-chat field naming the node, or none. Stored with the chat.
+
+### Registration and grant
+
+1. On the node: enable "Allow execution from a hub". Studio generates a node
+   keypair, keeps the private key in the OS keystore, and shows a short
+   one-time pairing code.
+2. On the hub: add the node by code. The hub learns the node's public key and
+   install id; the node records the hub's install id and public key.
+3. The node opens an outbound authenticated channel to the hub (WebSocket over
+   the same origin the pairing already verified), and keeps it alive with
+   heartbeats.
+4. Capabilities travel on connect and on change: OS, shell, available tools,
+   sandbox availability, permission ceiling, working folders, version.
+
+A grant is one node ↔ one hub. Revoking on the node drops the channel and
+invalidates outstanding requests. The hub cannot re-create it without a new code.
+
+### Per-chat target
+
+Each chat stores `executor: null | nodeId`. Default is `null` — plain chat, no
+tools, exactly today's behaviour. The composer shows the target; changing it
+applies to the **next** action, and a running action keeps the node it started
+on. If the target node is unreachable, execution actions fail visibly and chat
+continues.
+
+### A tool call, end to end
+
+1. The hub's model emits a tool call for a chat whose target is a node.
+2. The hub checks its own policy: is the tool allowed for this chat, is the
+   node's advertised capability sufficient, is the grant active?
+3. The hub sends a `tool_request` over the channel: request id, chat id, tool,
+   arguments, deadline, and the chat's working folder.
+4. The node checks **its own** policy: grant active, tier, tool allowed, path
+   inside the allowed folders, not destructive. It may ask the user on the node
+   if its tier requires it. It then runs the tool in Studio's existing runtime.
+5. The node streams `tool_progress` and a final `tool_result` or `tool_error`
+   with exit status, stdout/stderr (bounded), duration, and the node id.
+6. The hub records the result in the chat, labelled with the node. Late results
+   after a cancel are dropped and logged.
+
+Both sides keep the request id, and the node refuses a request whose chat/target
+no longer matches its live grant.
+
+### Permission tiers
+
+Three tiers, chosen per node, with a user-selected default for new chats:
+
+| Tier | Behaviour | Maps to Studio today |
+| --- | --- | --- |
+| **Full access** | Runs everything without asking; sandbox off. **Destructive operations still pause for an Allow/Deny confirmation** in the chat, in every tier. | `permission_mode: "full"`, owner only, `sandbox_level: "off"`, plus a destructive-confirmation gate |
+| **Approve for me** | Runs routine commands; asks on the node for risky ones — writes outside the working folder, network installs, privilege escalation, anything destructive. | `permission_mode: "auto"`, `sandbox_level: "high"` |
+| **Restricted** | Only reads and commands **inside the chat's working folder**, no network, no installs, no privilege escalation, no writes outside it, nothing destructive; asks for each write. | `permission_mode: "ask"` with a folder-scoped policy |
+
+Rules that hold in every tier:
+
+- Delete is never model-initiated. A destructive request pauses the run and shows
+  the existing Allow/Deny confirmation in the chat; the node refuses it without a
+  matching confirmation.
+- The node's tier is a **ceiling**. A chat cannot raise it; the hub cannot send a
+  tier in a request.
+- Full access requires the owner account on the node, matching
+  `full_access_permitted()`.
+- The user picks the default tier per node in the node's own Settings, and can
+  change a chat's effective tier downward within that ceiling.
+
+### Security model
+
+Threats and the answer:
+
+- **Compromised hub wants shell on a node.** The grant is the only door, it is
+  created on the node, and the node enforces the tier. A hub can therefore do
+  only what the user already allowed, and can be cut off on the node.
+- **Compromised node.** It sees only what the user's own chats send; it cannot
+  reach other nodes or the hub's credentials.
+- **Stolen node key.** Revoke on either side; keys rotate on re-pair.
+- **Model output trying to escape the folder.** Path checks happen on the node
+  after resolution (symlinks included), not in the model's text.
+- **Confused deputy on the laptop.** A chat on a hub the laptop merely *reads*
+  from cannot execute locally; local execution needs its own grant and tier.
+- **Replay.** Requests carry a nonce and deadline; the node rejects expired or
+  repeated ids.
+
+### Failure behaviour
+
+- Node offline at request time: the action fails with "Mac is not reachable",
+  and the chat continues; no retry against another machine.
+- Node disconnects mid-run: the action is marked failed with its node id; the
+  hub does not retry automatically.
+- Grant revoked mid-run: the node kills the process group and returns an error.
+- Target changed mid-run: the running action stays on its original node.
+- Result timeout: the hub shows a timeout and keeps listening for a late result
+  for a bounded window, labelling it as late.
+
+## Data model (sketch)
+
+- `executor_nodes`: node_id, install_id, display_name, public_key, capabilities,
+  last_seen, created_at.
+- `executor_grants`: node_id, hub_install_id, created_at, revoked_at.
+- `chat.executor`: nullable node_id on the chat record.
+- `executor_audit`: node_id, chat_id, request_id, tool, decision, started_at,
+  ended_at, exit_status, truncated output hash.
+
+Node-side state stays on the node: private key, tier, allowed folders, audit.
+
+## Protocol and policy details
+
+Settled while checking that this design is buildable as written:
+
+**Pairing bootstrap.** The node initiates everything. Setup on the node asks for
+the hub's address; the node verifies it exactly like a hub profile does today
+(service identity plus `studio_root_id`), then the user enters the one-time code
+shown by the hub. The code is redeemed over that verified connection, which is
+where the two sides exchange public keys and install ids; the code itself carries
+nothing but a secret. If the node cannot reach the hub, pairing fails visibly —
+no LAN discovery, no inbound port.
+
+**Whose authority.** Grants are owner-only. A node accepts a request only from
+the single hub install it was paired with, identified by install id and pinned
+public key; the hub asserts the acting account and the node refuses anything that
+is not the installation owner's. A non-owner account on a hub cannot execute on
+any node, whatever its local permissions say.
+
+**Tier resolution.** The node stores a ceiling per grant. A chat stores its
+requested tier; the hub sends that request, and the node clamps it to the
+ceiling and applies its own confirmation rules. The hub cannot raise a tier; the
+node cannot lower what the chat asked for without telling the user, who sees the
+effective tier in the transcript.
+
+**Which layer enables tools.** For a chat targeting a node, the hub enables the
+tool set the node advertises and records it on the chat; the desktop client stops
+stripping execution fields for that chat, because execution happens on the node,
+never on the client. Provider-hosted execution tools (OpenAI and Anthropic code
+execution) stay disabled in executor chats so the node is the single execution
+path. Chats with no executor keep today's plain-chat guard unchanged.
+
+**Cancel, revoke, channel loss.** A stop sends `tool_cancel`; the node kills the
+process group and acknowledges. If the channel drops without a cancel, the node
+kills the process group after a short grace period and records the outcome. A
+node-side revoke stops the process group immediately and is checked on every
+message, so it applies to in-flight work. A hub-side revoke takes effect on the
+node at its next heartbeat, at most one heartbeat interval later, and is reported
+in the node's audit log.
+
+**Keys.** The node generates its keypair on first enable. The private key lives in
+the node's Studio data directory with user-only permissions, matching how the
+app already stores local secrets; an OS-keystore backend is a later upgrade, and
+the design does not claim keystore protection today. The hub's identity is its
+install id plus its public key, pinned in the node's grant record.
+
+**Late results.** A result arriving after the hub timed out is shown in the UI,
+labelled with its node, and written to the audit log. It is **not** appended to
+the model's conversation, because the model has already moved on and an orphan
+tool result would corrupt the next turn. The model sees the timeout error.
+
+## Continuity: several devices, one chat
+
+### Chat as an event stream
+
+The hub is the only writer of chat state. Every change is appended as a
+sequence-numbered event: `message.added`, `run.started`, `run.delta`,
+`tool.requested`, `tool.result`, `run.finished`, `chat.updated`,
+`confirmation.opened`, `confirmation.resolved`.
+
+- A client subscribes to a chat and sends the last sequence it saw. On reconnect
+  the hub replays from there, so a closed laptop catches up and nothing is lost.
+- Sends carry a client-generated message id; the hub deduplicates, so a retry
+  after a dropped acknowledgement cannot double-post.
+- The hub's sequence is the order. A client may echo optimistically but must
+  reconcile to the hub's event.
+- One generation runs per chat at a time. A second device that sends while a run
+  is active either queues behind it or is told "this chat is already running",
+  never two model turns interleaved.
+- Confirmation cards are events. Whichever device resolves one first wins; the
+  card disappears on the other, and the node still requires the bound
+  confirmation. This is what makes approving from either device work.
+- Presence ("also open on Mac") is optional polish, not required for correctness.
+
+### Files between machines
+
+- Upload: the client sends the file to the hub (the existing upload path), the
+  hub streams it to the node over the channel in chunks with a content hash, into
+  the chat's project folder.
+- Download: node → hub → client, same chunking.
+- Paths are resolved on the node; a transfer cannot escape the project folder.
+  Transfers resume after a reconnect and are rejected if the hash does not match.
+- Size caps and a visible progress row in the chat, like any other tool result.
+
+### Projects
+
+- A project record on the hub: name, target node, folder path, and an
+  instructions document.
+- A chat references a project. The executor receives the folder; the instructions
+  are injected into that chat's context, the way a project brief works in Claude.
+- Changing a project's target does not move files; it changes where the next
+  action runs, and the chat says so.
+
+### Durable runs
+
+- Runs are hub-owned records with their events, which the backend already does
+  for generation runs. Closing every client does not stop a run.
+- Reopening the chat subscribes and replays, so a long build is still there, with
+  its output, when you come back.
+- If a run finishes with no client watching, the desktop shows a notification.
+- If the hub restarts, unfinished runs are marked interrupted. The node kills its
+  process group when the channel drops, so nothing keeps running headless.
+
+## Implementation slices
+
+1. **Role and node identity** — first-run choice of main vs node, stored with the
+   install identity and changeable later; enable executor on a machine, keypair,
+   pairing code, grant record, revocation; tests for the refusal paths.
+2. **Channel and capabilities** — node-initiated authenticated connection,
+   heartbeats, capability advertisement including node-local MCP servers and
+   skills, request/response envelope, replay and expiry handling, version refusal.
+3. **Chat event stream** — sequence numbers, subscribe/replay, idempotent sends,
+   single-run rule. This is what makes two devices watching one chat work, and it
+   is independent of execution, so it lands early.
+4. **Terminal tool on a node** — executes on the node, streams output, enforces
+   folders and the destructive confirmation; audit rows.
+5. **Tiers** — the three-tier policy engine on the node, the default setting, and
+   the confirmation surface on any client.
+6. **Durable runs** — reattach, replay, notify on completion, interrupted-run
+   handling after a hub restart.
+7. **Files between machines** — chunked transfer with hashes, resume, caps,
+   progress.
+8. **Projects** — folder and instructions, injected into context, shown in the
+   chat.
+9. **Per-chat target in the UI** — picker, persistence, "no executor" default,
+   visible label in the transcript, failure states.
+10. **Failure/UX matrix** — offline, revoked, mid-run switch, timeout, late
+    result, two devices racing a send or an approval.
+
+## Later, named so they are not forgotten
+
+- Remote screen frames for computer use.
+- A node file browser.
+- Hub/node version negotiation beyond refusing a mismatch.
+- Multi-user accounts and sharing (Open WebUI's territory; out of scope for the
+  same-user goal).
+
+## Decisions left to the builder
+
+- Transport framing details (WebSocket vs. long-poll) and reconnect backoff.
+- Whether the channel multiplexes several nodes per connection (no: one node, one
+  hub, one connection).
+- How output is bounded and truncated (bytes, lines, both).
+- Where the node's audit log lives and how it is surfaced.
+- Whether a chat without a project gets the node's default folder (proposal: yes,
+  and it says so in the composer).
+
+## Decisions taken (proposed, for approval)
+
+- One target per chat. Running the same action on two machines at once is not
+  supported; it doubles the failure surface for little gain.
+- A laptop that is also a client may be an executor, but its node is off until
+  enabled on that machine.
+- The machine chosen as the chat home at install is the hub; a node is a client
+  of it. Changing the role later does not move chats.
+
+## Destructive confirmations (decided)
+
+A destructive request pauses the run and shows the same Allow / Deny card the chat
+already uses for tool confirmations, in every tier including Full access.
+
+1. The node classifies the request as destructive before running anything.
+2. The run pauses; the hub renders the confirmation with the command, its target
+   machine, and the path it would touch.
+3. **Allow** sends `confirm_response` bound to that request id and chat; anything
+   else, including a timeout, denies it.
+4. The node runs the operation only with that matching confirmation and refuses a
+   destructive call that arrives without one.
+
+Because the decision travels through the hub, a compromised hub could approve on
+your behalf. The node therefore also records the approval in its own audit log
+with the originating hub, and the grant can be revoked on the machine. That
+residual risk is the price of an inline Allow/Deny instead of a prompt on the
+target, and it is stated rather than hidden.
+
+The policy check is not a sandbox: it does not bind arbitrary `python` or shell
+scripts that delete files on their own. Real isolation is `sandbox_level: "high"`,
+which Full access gives up by definition.
+
+## Approval
+
+Not approved. Nothing is implemented until the user approves this document and a
+plan is written from it.
