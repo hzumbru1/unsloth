@@ -196,6 +196,10 @@ test("stops when the signal aborts", async () => { ... });
 - [ ] **Step 1: Write the failing tests** — a frame causes exactly one `poll()`; a closed stream leaves the interval running; an unsupported endpoint stops retrying.
 - [ ] **Step 2: Run, expect failure.**
 - [ ] **Step 3: Implement.** Keep `sync.noteOwnWrite` wiring and `sync.poll` untouched; the stream is a trigger, not a replacement. Rebuild the watch subscription when the watched thread ids change (the engine recomputes ids per poll, so pass a getter and resubscribe on change).
+  - **Cursor rule:** adopt `frame.revision` verbatim, even when it is *lower* than the previous cursor (a reset database emits one snapshot below the client's cursor, then idles). Never `max(previous, frame.revision)` — that would re-send an ahead cursor on every reconnect. Always use the global `revision`, never a per-thread value.
+  - **Cap:** at most 50 ids per request; the server returns 400 above that, which is not "unsupported". Truncate deterministically and keep the sidebar's empty set as the global watch.
+  - **Liveness:** the server sends no data on an unchanged chat and only a keepalive comment after 15 s, and `readSseJsonEvents` drops comment frames. Pass a stall timeout comfortably above 15 s (45 s) so a silently dead socket becomes `"closed"` and the interval takes over, rather than hanging or flapping on a healthy idle stream.
+  - **Seeding:** attach with the last known revision when there is one, so an unchanged attach stays silent; start at `0`, never `-1`.
 - [ ] **Step 4: Pass** — run `tests/remote-history-sync.test.ts`, `tests/live-chat-watch.test.ts`, `tests/sidebar-server-paging.test.ts`, `tests/sidebar-row-pages-races.test.ts`.
 - [ ] **Step 5: Commit** — `git commit -m "feat(chat): trigger sync on pushed revisions"`.
 
