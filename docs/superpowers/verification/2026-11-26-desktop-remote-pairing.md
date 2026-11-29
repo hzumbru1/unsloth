@@ -4,9 +4,10 @@
 **Scope:** Task 6 of the desktop remote-pairing slice (Tasks 1–5 implementation)
 **Spec:** `docs/superpowers/specs/2026-11-26-desktop-remote-pairing-design.md`
 **Verdict:** pass with limitations. The automated slice checks and an isolated
-two-Studio backend smoke pass. The native Tauri build, real webview CSP, packaged
-desktop flow, and live local-lifecycle observation were not executed because the
-native toolchain is unavailable.
+two-Studio backend smoke pass. The native Rust code now compiles and its 756
+tests pass, and a Tauri debug build was produced (see "Native verification"
+below). A live webview CSP run, the packaged desktop flow, and a two-machine
+session were not executed.
 
 This record is a verification artifact, not a new runtime feature. No commit,
 push, publication, or upstream comment was made.
@@ -22,8 +23,9 @@ push, publication, or upstream comment was made.
 - TypeScript `7.0.2`.
 - Python `3.12.16` in the isolated mesh/backend virtual environment
   `<TEMP>\unsloth-mesh-venv`.
-- `cargo` and `rustc` are absent (`where.exe cargo`/`rustc` exit 1; no
-  `%USERPROFILE%\.cargo\bin` toolchain).
+- At Task 6 time `cargo` and `rustc` were absent (`where.exe cargo`/`rustc` exit
+  1; no `%USERPROFILE%\.cargo\bin` toolchain). The toolchain was installed later;
+  see "Native verification".
 
 ## Automated verification
 
@@ -450,6 +452,38 @@ Results on the rebased tree:
   `fieldset`, restoring narrow-width sizing.
 - `remote-plain-chat.test.ts` asserts each of those gates, including the CSS
   selector.
+
+## Native verification (2026-11-28)
+
+The native toolchain was installed on the development machine specifically to
+close this gap:
+
+- `rustup` 1.29.3, `rustc`/`cargo` 1.100.1, host
+  `aarch64-pc-windows-msvc`;
+- Visual Studio Build Tools 17.14 with MSVC 14.44
+  (`link.exe` for Hostarm64/arm64);
+- LLVM `clang`/`clang-cl`, required by `ring` and `aws-lc-sys` on
+  Windows ARM64.
+
+Commands ran with `vcvarsall.bat arm64` and both toolchains on `PATH`:
+
+| Command | Result |
+| --- | --- |
+| `cargo check --all-targets` | exit 0, 17 warnings (pre-existing `cfg`-gated unused imports/vars) |
+| `cargo check --all-targets --release` | exit 0 |
+| `cargo test --no-fail-fast` | 756 passed, 0 failed, 0 ignored |
+| `npx --prefix studio tauri build --debug --no-bundle` | exit 0, `unsloth-studio.exe` built (50.6 MB) in 55 s |
+
+The four `remote_profiles` unit tests that this slice added all pass:
+
+- `origins_drop_paths_and_reject_credentials_and_non_http_urls`
+- `health_url_keeps_proxy_paths_and_rejects_credentials`
+- `sync_persists_only_public_origins_and_marks_only_new_origins_for_reload`
+- `launch_environment_merges_public_mirror_and_explicit_configuration`
+
+This closes the "never compiled" limitation. It does **not** prove runtime
+behaviour: no webview CSP was exercised against a live hub, no packaged desktop
+session ran, and the two-machine flow is still unexecuted.
 
 Remaining work and the native gates are listed in
 `docs/superpowers/plans/2026-11-28-completion-path.md`.

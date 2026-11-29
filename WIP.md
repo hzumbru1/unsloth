@@ -39,27 +39,32 @@ New mesh modules are MIT-0; the combined Studio fork stays AGPL-3.0-only.
 
 Automated checks on the machine that built this branch:
 
-- 17,805 of 17,816 frontend tests passed, 0 failed, 11 environment-dependent
-  skips (branch rebased onto upstream `b2d44f9b75`)
+- 17,808 of 17,819 frontend tests passed, 0 failed, 11 environment-dependent
+  skips (branch rebased onto current upstream `main`)
 - focused remote-pairing, login, and scope-gate set: 151/151; backend mesh
   tests: 33/33; typecheck and production build pass
+- Rust compiles: `cargo check --all-targets` and `--release` pass, and
+  `cargo test --no-fail-fast` runs 756 tests with 0 failures, including the
+  native hub-origin and verifier tests
+- a Tauri debug build produces a runnable `unsloth-studio.exe`
 - an isolated two-backend smoke over loopback: profile sign-in, cross-hub
   session isolation, expired-session recovery, hub restart, and the
   external-vs-managed mesh distinction
 
 ## What is not verified
 
-- **No native build.** `cargo`/`rustc` were unavailable, so the Tauri Rust
-  code, the CSP origin mirror, and the packaged desktop app were never
-  compiled or run here.
-- **No real webview/CSP run** and no packaged two-machine desktop session.
+- **No runtime native run.** The app compiles and its tests pass, but no webview
+  CSP was exercised against a live hub and no packaged desktop session was
+  started from the built binary.
+- **No two-machine session.** The live pairing flow has not been run between two
+  real computers over a tunnel.
 - The backend smoke used loopback only, with no model loaded, so no live chat
   completion happened.
 - Cross-device terminal or computer execution is **not implemented**. That is
   the next project slice, not this one.
 
-Treat the security-sensitive native path as unreviewed by execution: read it
-before trusting it.
+Treat the security-sensitive native path as compiled and unit-tested but not
+runtime-verified: read it before trusting it.
 
 ## Safety notes
 

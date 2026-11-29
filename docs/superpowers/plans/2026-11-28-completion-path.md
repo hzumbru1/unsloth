@@ -18,24 +18,30 @@ finish lines, because "complete" means different things for each:
 
 ## Where the branch stands
 
-- Full frontend suite: 17,816 tests, 17,805 passed, 0 failed, 11 skipped.
+- Full frontend suite: 17,819 tests, 17,808 passed, 0 failed, 11 skipped.
 - Focused remote-pairing/login/scope-gate set: 151/151. Backend mesh: 33/33.
 - Typecheck and production build pass. Working tree is clean.
-- Native Rust/Tauri is unexecuted: Rust is installed, but the MSVC linker is
-  absent, so even `cargo check` stops at "linker `link.exe` not found". The CSP
-  mirror and verifier have only been read, never compiled.
+- Native Rust/Tauri: compiles and its 756 tests pass; a debug
+  `unsloth-studio.exe` was built. Runtime behaviour (webview CSP against a live
+  hub, packaged two-machine session) is still unexercised.
 
 ## A. Finish this slice
 
-### A1. Native build and Rust tests (the one real gap)
+### A1. Native build and Rust tests (done 2026-11-28)
 
-The Rust toolchain is installed here (`rustup` 1.29.3, `rustc` 1.100.1,
-`aarch64-pc-windows-msvc`). The MSVC linker is not, and every `cargo` command
-compiles build scripts as binaries, so `cargo check` fails with
-"linker `link.exe` not found" until the C++ build tools exist.
+`cargo check --all-targets`, `cargo check --all-targets --release`, and
+`cargo test --no-fail-fast` (756 tests) pass, and
+`tauri build --debug --no-bundle` produced a runnable
+`unsloth-studio.exe`. The toolchain used: rustc 1.100.1
+(`aarch64-pc-windows-msvc`), VS Build Tools 17.14 / MSVC 14.44, LLVM
+`clang`/`clang-cl`.
 
-Install Visual Studio Build Tools (elevated), then run the same gates upstream
-CI uses in `.github/workflows/studio-tauri-native-ci.yml`:
+Still open from this item: nothing on the build side. The remaining native gap
+is runtime behaviour — see A2 and A3.
+
+Original instructions, kept for a fresh machine: install Rust plus the C++
+build tools and LLVM, then run the same gates upstream CI uses in
+`.github/workflows/studio-tauri-native-ci.yml`:
 
 ```bash
 cd studio/src-tauri
@@ -208,8 +214,10 @@ git rebase origin/main
 
 ## Definition of done for this slice
 
-- Native `cargo test`, `cargo check --release`, and a Tauri build pass.
+- Native `cargo test`, `cargo check --release`, and a Tauri build pass. **Done
+  2026-11-28** (756 tests, debug build produced).
 - One real two-machine session completes the five steps in A3.
 - No known failing gate; the deferred list is either closed or consciously
   accepted.
-- The verification record states native evidence, not just source assertions.
+- The verification record states runtime evidence, not just compile and test
+  evidence.
