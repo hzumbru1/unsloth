@@ -55,7 +55,7 @@
 - Consumes: `get_chat_history_revisions(thread_ids: list[str]) -> tuple[int, dict[str, int]]`; `_REVISION_THREADS_MAX` from `routes/chat_history.py`; `get_current_subject`; `current_account`, `run_as`, `installation_has_managed_accounts` as used by `chat_generation_events`.
 - Produces: `POST /api/chat/watch?threadId=<id>&after=<int>` → `text/event-stream`, frame
   `data: {"revision": <int>, "threads": {"<id>": <int>}}`, and
-  `chat_watch_frames(thread_ids, after, *, read_revisions, poll_ms=1000, keepalive_ms=15000)`.
+  `chat_watch_frames(thread_ids, after, *, read_revisions, poll_ms=750, keepalive_ms=15000)`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -135,18 +135,26 @@ git commit -m "test(chat): pin one frame per change and the cursor cases"
 
 ---
 
-### Task 3: Two watchers, one write
+### Task 3: Two watchers, baseline-then-write, and Task 2 cleanup
 
-**Files:** Test only: `studio/backend/tests/test_chat_watch.py`
+**Files:** `studio/backend/tests/test_chat_watch.py`, plus a small cleanup in `studio/backend/routes/chat_watch.py`
 
-- [ ] **Step 1: Write the failing test**
+Absorbs the Task 2 review:
 
-```python
-async def test_two_watchers_both_see_one_write(): ...
+1. **The missing case (Important).** `test_watch_baseline_then_a_later_write_emits_again`: scripted reads `(50, …)`, `(50, …)`, `(60, …)` with `after=100`; assert frames are exactly `50` then `60` and that only three reads happened. Do **not** use the quiet-window helper — cancelling the `anext` closes the generator.
+2. **Two watchers.** Two generators over the same ids, one scripted write, both yield the new revision. This is the regression guard against module-level cursor state.
+3. **keepalive validation.** `POST keepalive_ms=0` and `-5` → 422, with the generator stub never called.
+4. **End-to-end wiring.** One route test with the real generator: `POST ?after=<seeded revision + 1>` yields exactly one frame and the client closes.
+5. **Cleanup.** Delete the unused `_take_first` helper. Either delete the `first_read`/`baseline` locals as dead (the general `revision != after` rule already covers the case) or keep them with a test that fails without them; prefer deleting.
+
+- [ ] **Step 1: Write the tests above, expect the baseline-then-write and keepalive cases to fail or be absent.**
+- [ ] **Step 2: Implement the cleanup if the tests allow it.**
+- [ ] **Step 3: Run the file and the neighbouring guards.**
+- [ ] **Step 4: Commit**
+
+```bash
+git commit -m "test(chat): baseline-then-write, two watchers and keepalive limits"
 ```
-
-- [ ] **Step 2: Run it.** If it passes immediately, keep it — it is the regression guard that no module-level last-seen state exists.
-- [ ] **Step 3: Commit** — `git commit -m "test(chat): two watchers receive one revision change"`.
 
 ---
 
@@ -211,5 +219,5 @@ test("stops when the signal aborts", async () => { ... });
 - Modify: `docs/superpowers/verification/2026-11-26-desktop-remote-pairing.md`
 - Modify: this plan (tick boxes)
 
-- [ ] **Step 1: Note the endpoint, its POST verb and why, the fallback, the measured first-frame latency, and the per-watcher read rate** (one counter read per `poll_ms`, not a guess; name the shared-poller follow-up if the rate matters).
+- [ ] **Step 1: Note the endpoint, its POST verb and why, the fallback, the measured first-frame latency, and the per-watcher read rate.** State 750 ms (the code's interval), and say GET is "not served" rather than "405": with the frontend mounted the SPA catch-all answers 404. Name the shared-poller follow-up if the read rate matters.
 - [ ] **Step 2: Commit** — `git commit -m "docs: record the live chat watch"`.
