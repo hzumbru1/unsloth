@@ -488,3 +488,48 @@ session ran, and the two-machine flow is still unexecuted.
 Remaining work and the native gates are listed in
 `docs/superpowers/plans/2026-11-28-completion-path.md`.
 
+## Live chat watch (2026-11-28)
+
+Plan: `docs/superpowers/plans/2026-11-28-live-chat-watch.md`.
+
+This is the first slice of the executor project and it is independent of
+execution: it reduces the lag between two devices viewing one chat.
+
+- `POST /api/chat/watch` streams `{"revision": <int>, "threads": {<id>: <int>}}`
+  frames over SSE, one per observed change, with a comment keepalive. It is POST
+  because Quick Tunnels buffer a GET stream until it closes; GET is not served.
+- The server reads the existing revision counters every 750 ms per open watcher,
+  emits a baseline snapshot when the client's cursor is ahead (a reset database),
+  raises 400 above 50 thread ids, requires a session, and pins the request's
+  account before streaming for managed-account installs.
+- The frontend subscribes, uses each frame only to run the existing
+  `sync.poll()`, adopts `frame.revision` verbatim (it can go backwards), caps the
+  watched set at 50, aborts after a 45 s stall, pauses while the tab is hidden and
+  resumes from the last revision, and reconnects with 15/30/60 s backoff.
+- The 4 s revision poll and `GET /api/chat/revision` remain as the fallback, and
+  the sync engine's own-write suppression is untouched.
+
+Evidence:
+
+- Backend: `pytest` on the watch, chat-history, route-prefix, SSE-header, route
+  import and tunnel suites: 133 passed.
+- Frontend: full suite 17,850 tests, 17,839 passed, 0 failed, 11 skipped.
+- Typecheck and production build pass; ESLint is clean on the touched files.
+- Review found and fixed: a GET stream would have failed over a tunnel; a stall
+  abort left the controller set so reconnect never fired; hidden tabs kept the
+  stream open; two teardown guards were unpinned by mutation.
+
+Not claimed:
+
+- No wall-clock latency was measured. The tests prove behaviour (one frame per
+  change, one poll per frame, no re-emission), not an observed first-frame time.
+- Server-side DB reads rise: roughly 1.33 counter reads per second per open
+  watcher, against one client request per 4 s before. A shared server-side poller
+  fanned out to subscribers is the follow-up if that matters.
+- `unsupported` is sticky for the page's lifetime; an older hub is never retried
+  until reload.
+- Threads beyond the 50-id cap only receive the 4 s fallback.
+- A stream whose promise never settles leaves the watcher idle; the interval
+  still polls.
+- No live two-device run was performed.
+
