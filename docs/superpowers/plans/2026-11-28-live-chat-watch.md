@@ -4,7 +4,7 @@
 
 **Goal:** Make a chat open on two devices update in about a second instead of up to twelve, by pushing revision changes over one authenticated server stream instead of polling every four seconds per client.
 
-**Architecture:** The backend already keeps a per-thread and global change counter (`chat_history_revisions`, bumped by SQLite triggers) and exposes it at `GET /api/chat/revision` as `{revision, threads}`. This plan adds an SSE endpoint that watches the same counters and emits a frame when they move, and changes the frontend's existing scheduler so an incoming frame runs the *existing* `sync.poll()` instead of the stream re-implementing any sync logic. The 4-second interval stays as the fallback. This is a latency and load fix, not yet the full event log: content still comes from the existing fetch, and a client attached to a live run keeps using the run's own replay stream.
+**Architecture:** The backend already keeps a per-thread and global change counter (`chat_history_revisions`, bumped by SQLite triggers) and exposes it at `GET /api/chat/revision` as `{revision, threads}`. This plan adds a **POST** SSE endpoint that watches the same counters and emits a frame when they move, and changes the frontend's existing scheduler so an incoming frame runs the *existing* `sync.poll()` instead of the stream re-implementing any sync logic. The 4-second interval stays as the fallback. Honest load note: the client stops issuing one request per four seconds, but the server now reads the counter about once a second per open watcher, so DB reads rise while requests and latency fall. A shared server-side poller fanned out to subscribers is the follow-up if that shows up in measurements. This is not yet the full event log: content still comes from the existing fetch, and a client attached to a live run keeps using the run's own replay stream.
 
 **Tech Stack:** Python 3.12 / FastAPI / SQLite (`studio/backend`), TypeScript + React (`studio/frontend`), Node's built-in test runner with `--experimental-strip-types`.
 
@@ -28,6 +28,9 @@
 - `createRemoteHistorySync` keeps its semantics. The stream drives it; it does not re-implement it.
 - `REMOTE_HISTORY_POLL_MS` and the interval stay as the fallback. A 404/405 from the watch endpoint means an older server: fall back silently, as `getChatHistoryRevision` already does.
 - Own-write suppression must survive: a client must not refetch because of its own write.
+- First-party event streams are **POST**, not GET: Quick Tunnels buffer a GET stream and deliver no
+  first byte until it closes (`tests/test_quick_tunnel_streaming_routes.py`). The watch endpoint
+  must follow `chat_generation_events`.
 - No new dependency. Use FastAPI `StreamingResponse` and the existing `readSseJsonEvents`.
 - Frontend tests: `node --experimental-strip-types --test <file>`; backend: the project venv's `pytest`.
 
@@ -50,9 +53,9 @@
 
 **Interfaces:**
 - Consumes: `get_chat_history_revisions(thread_ids: list[str]) -> tuple[int, dict[str, int]]`; `_REVISION_THREADS_MAX` from `routes/chat_history.py`; `get_current_subject`; `current_account`, `run_as`, `installation_has_managed_accounts` as used by `chat_generation_events`.
-- Produces: `GET /api/chat/watch?threadId=<id>&after=<int>` → `text/event-stream`, frame
+- Produces: `POST /api/chat/watch?threadId=<id>&after=<int>` → `text/event-stream`, frame
   `data: {"revision": <int>, "threads": {"<id>": <int>}}`, and
-  `chat_watch_frames(thread_ids, after, *, read_revisions, poll_ms=750, keepalive_ms=15000)`.
+  `chat_watch_frames(thread_ids, after, *, read_revisions, poll_ms=1000, keepalive_ms=15000)`.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -82,25 +85,53 @@ git commit -m "feat(chat): stream revision changes"
 
 ---
 
-### Task 2: Limits, auth, keepalive
+### Task 2: Tunnel-safe verb, limits, auth, keepalive (absorbs the Task 1 review)
 
 **Files:**
 - Modify: `studio/backend/routes/chat_watch.py`
-- Test: `studio/backend/tests/test_chat_watch.py`
+- Modify: `studio/backend/tests/test_chat_watch.py`
 
-**Interfaces:** the same route; adds 401 without a session, 400 above 50 ids, and keepalive frames with no changes.
+**Interfaces:** `POST /api/chat/watch` (GET is removed: Quick Tunnels buffer GET SSE until close); 401 without a session; 400 above 50 ids; keepalive frames with no changes; an explicit snapshot frame when `revision < after`; injectable `keepalive_ms` for tests.
+
+**Why the verb changes:** `tests/test_quick_tunnel_streaming_routes.py` records that a GET stream through a Quick Tunnel delivers no first byte until it closes, and every first-party stream in this repo is POST for that reason (`chat_generation_events`, `research_runs`, `rag`, `export`, `training`). A GET watch would silently do nothing on the remote path this feature exists for.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```python
-def test_watch_rejects_unauthenticated(client): ...
-def test_watch_rejects_more_than_50_thread_ids(client): ...  # 400, matching /api/chat/revision
-def test_watch_keeps_alive_without_changes(): ...
+def test_watch_is_post_only(client): ...          # GET returns 405; POST with a finite stub streams
+def test_watch_rejects_unauthenticated(client): ...  # POST, no session → 401 before the body starts
+def test_watch_rejects_more_than_50_thread_ids(client): ...  # POST → 400, same body shape as /api/chat/revision
+def test_watch_emits_a_baseline_when_after_is_ahead(): ...  # revision < after → one snapshot frame, then silence
+async def test_watch_keeps_alive_without_changes(): ...  # generator with keepalive_ms=20 starts with ":"
 ```
 
-- [ ] **Step 2: Run, expect failure** — `pytest ... -k "unauthenticated or 50 or keeps_alive" -v`.
-- [ ] **Step 3: Implement** — reuse `get_current_subject`; keep the 400 body identical in shape to `chat_history_revision`.
-- [ ] **Step 4: Pass and commit** — `git commit -m "feat(chat): auth, limits and keepalive for the watch stream"`.
+For route-level tests that must observe a stream, pass a short finite iterator through a dependency override (or `client.stream(...)` and close after the first frame); `client.get("/api/chat/watch")` would block forever on the real generator. 401 and 400 raise before the response starts and are safe.
+
+- [ ] **Step 2: Run, expect failure** — the verb test fails immediately; the keepalive test needs the injected interval to exist.
+
+- [ ] **Step 3: Implement**
+  - Change the decorator to `@router.post("/watch")`; do not register GET.
+  - Add `keepalive_ms` as a route parameter with a default, forwarded to the generator, so tests can shorten it without sleeping 15 s.
+  - In the generator, when the first read shows `revision < after`, emit one snapshot frame and continue from there (a client resuming a cursor from a reset or re-installed database must not stall).
+  - Keep the 400 body identical to `chat_history_revision`.
+
+- [ ] **Step 4: Pass and commit**
+
+```bash
+pytest studio/backend/tests/test_chat_watch.py -v
+git add studio/backend/routes/chat_watch.py studio/backend/tests/test_chat_watch.py
+git commit -m "fix(chat): POST-only watch stream, baseline cursor and keepalive tests"
+```
+
+- [ ] **Step 5: Extend the frame tests** (same task, same commit style)
+  - an unchanged start emits nothing;
+  - the poll after an emitted frame emits no second data frame;
+  - `after=0` baselines existing history;
+  - the counter assertion is `revision >= max(threads.values())`, not equality.
+
+```bash
+git commit -m "test(chat): pin one frame per change and the cursor cases"
+```
 
 ---
 
@@ -139,7 +170,7 @@ test("stops when the signal aborts", async () => { ... });
 ```
 
 - [ ] **Step 2: Run, expect failure** — `node --experimental-strip-types --test tests/live-chat-watch.test.ts`.
-- [ ] **Step 3: Implement** — build `/api/chat/watch` with one `threadId` per id and `after`; `authFetch` with `accept: text/event-stream`; 404/405 → `"unsupported"`; iterate frames; return `"closed"` when the body ends.
+- [ ] **Step 3: Implement** — `POST` `/api/chat/watch` with one `threadId` per id and `after`; `authFetch` with `method: "POST"`, `accept: text/event-stream` and an empty JSON body; 404/405 → `"unsupported"`; iterate frames; return `"closed"` when the body ends.
 - [ ] **Step 4: Pass and commit** — `git commit -m "feat(chat): watch revision changes over SSE"`.
 
 ---
@@ -180,5 +211,5 @@ test("stops when the signal aborts", async () => { ... });
 - Modify: `docs/superpowers/verification/2026-11-26-desktop-remote-pairing.md`
 - Modify: this plan (tick boxes)
 
-- [ ] **Step 1: Note the endpoint, the fallback, and the latency the tests prove** (state the poll interval, not a guess).
+- [ ] **Step 1: Note the endpoint, its POST verb and why, the fallback, the measured first-frame latency, and the per-watcher read rate** (one counter read per `poll_ms`, not a guess; name the shared-poller follow-up if the rate matters).
 - [ ] **Step 2: Commit** — `git commit -m "docs: record the live chat watch"`.
