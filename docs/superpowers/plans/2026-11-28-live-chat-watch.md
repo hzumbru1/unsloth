@@ -206,16 +206,26 @@ test("stops when the signal aborts", async () => { ... });
 
 ---
 
-### Task 6: Visibility and reconnect
+### Task 6: Visibility, reconnect, and the Task 5 state defects
 
 **Files:**
 - Modify: `studio/frontend/src/features/chat/utils/remote-history-watch.ts`
+- Modify: `studio/frontend/src/features/chat/api/chat-watch-api.ts` (two hardening lines)
 - Test: `studio/frontend/tests/live-chat-watch.test.ts`
 
-- [ ] **Step 1: Write the failing tests** — hidden → abort; visible → resubscribe with the last revision seen; reconnect does not duplicate a change already applied.
-- [ ] **Step 2: Implement** — reuse the existing `visibilitychange` handler; pass the last frame's `revision` as `after`.
-  - **No tight loop.** The watch's fetch catch is deliberately broad, so a persistent misconfiguration (bad origin, account transition) also returns `"closed"`. Reconnect on a backoff (start ~15 s, double to a minute) and reset it on a received frame; never reopen immediately after `"closed"`, and never reopen after an abort caused by hiding or `detach()`.
-- [ ] **Step 3: Pass and commit** — `git commit -m "fix(chat): pause the watch while hidden and resume from the cursor"`.
+Absorbs the Task 5 review:
+
+1. **Stall abort leaves "attached" state (Important).** The 45 s timer aborts the stream, and both settle handlers bail on `!alive()` before clearing the stall and the controller, so `controller` stays non-null and the stall handle is never cleared. Clear both outside that early return (a generation-checked `finally`), and route every stop through one function that clears the stall, nulls the controller, and bumps the generation.
+2. **Hidden tabs keep the stream (Important).** `poll()` calls `ensureWatch()` before `sync.poll()`'s visibility guard, so a hidden tab keeps its SSE open and `start()` can open one while hidden. On `visibilitychange` to hidden: stop the watch (and clear the stall). On visible: reattach with `watchCursor`.
+3. **Tell apart why a stream ended.** "closed" from a network error and "closed" from an abort we caused look identical. Record a per-generation `abortedByUs` flag (hide, detach, id change) and reconnect only when it is false.
+4. **Backoff.** Start 15 s, double to 60 s, reset on a received frame; clear it in `detach`; never arm it when `watchUnsupported` is set; never reopen synchronously from the settle handler.
+5. **Two hardening lines in `chat-watch-api.ts`:** cancel the body on any non-ok status, and `await iterator.return?.(undefined).catch(() => undefined)`.
+6. **Close the Task 5 test gaps** (each was mutation-verified as invisible): a frame arriving after `detach()` must not poll; an interval tick with a live stream must not add an attach; `clearStall` runs on detach and close; `armStall` runs per frame; the own-write subscription receives `sync.noteOwnWrite`; hide → signal aborted, stall cleared, no reconnect scheduled; visible → resubscribe with `after` equal to the last frame revision.
+
+- [ ] **Step 1: Write the failing tests above** (the hidden case needs `visibilityState = "hidden"`).
+- [ ] **Step 2: Implement 1–5, keeping one poll per frame and the single-flight property.**
+- [ ] **Step 3: Pass** — `tests/live-chat-watch.test.ts`, `tests/remote-history-sync.test.ts`, `tests/sidebar-server-paging.test.ts`, `tests/sidebar-row-pages-races.test.ts`, plus typecheck.
+- [ ] **Step 4: Commit** — `git commit -m "fix(chat): pause the watch while hidden and resume from the cursor"`.
 
 ---
 
