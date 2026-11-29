@@ -235,5 +235,5 @@ Absorbs the Task 5 review:
 - Modify: `docs/superpowers/verification/2026-11-26-desktop-remote-pairing.md`
 - Modify: this plan (tick boxes)
 
-- [x] **Step 1: Note the endpoint, its POST verb and why, the fallback, the measured first-frame latency, and the per-watcher read rate.** State 750 ms (the code's interval), and say GET is "not served" rather than "405": with the frontend mounted the SPA catch-all answers 404. Name the shared-poller follow-up if the read rate matters.
+- [x] **Step 1: Note the endpoint, its POST verb and why, the fallback, the design latency (750 ms poll plus one fetch, marked unmeasured), and the per-watcher read rate.** State 750 ms (the code's interval), and say GET is "not served" rather than "405": with the frontend mounted the SPA catch-all answers 404. Name the shared-poller follow-up if the read rate matters.
 - [x] **Step 2: Commit** â€” `git commit -m "docs: record the live chat watch"`.
