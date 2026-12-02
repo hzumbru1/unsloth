@@ -5,6 +5,7 @@
 import { useT } from "@/i18n";
 import { useEffect, useRef } from "react";
 import { ConnectionProfilesPanel } from "../components/connection-profiles-panel";
+import { ExecutorMachinePanel } from "../components/executor-machine-panel";
 import { KeylessApiAccessSection } from "../components/keyless-api-access-section";
 import { LanAccessSection } from "../components/lan-access-section";
 import { RemoteAccessSection } from "../components/remote-access-section";
@@ -53,6 +54,8 @@ export function RemoteLanTab() {
       </header>
 
       <ConnectionProfilesPanel />
+
+      <ExecutorMachinePanel />
 
       <RemoteAccessSection />
 

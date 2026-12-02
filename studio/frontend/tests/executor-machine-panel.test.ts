@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+// "This machine" settings panel: role, hub-side pairing codes and node grants.
+// The controller is plain and injected, so the network never runs in these tests.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+import * as React from "react";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import * as jsxRuntime from "react/jsx-runtime";
+
+import { loadWithStubs } from "./helpers/module-stubs.ts";
+
+type ApiTarget =
+  | { kind: "local"; port: number }
+  | { kind: "remote"; profileId: string; baseUrl: string };
+
+type Role = "main" | "node";
+
+type PairedNode = {
+  node_install_id: string;
+  display_name: string;
+  paired_at: number;
+  revoked_at: number | null;
+};
+
+type PairedHub = {
+  hub_install_id: string;
+  base_url: string;
+  paired_at: number;
+  revoked_at: number | null;
+};
+
+type State = {
+  role: Role | null;
+  installIdPrefix: string | null;
+  pairingCode: { code: string; expiresAt: number } | null;
+  nodes: PairedNode[];
+  grants: PairedHub[];
+};
+
+type Deps = {
+  fetch: (input: string, init?: RequestInit) => Promise<Response>;
+  getTarget: () => ApiTarget;
+};
+
+type Controller = {
+  getState: () => State;
+  load: () => Promise<void>;
+  setRole: (role: Role) => Promise<void>;
+  generatePairingCode: () => Promise<void>;
+  revokeNode: (installId: string) => Promise<void>;
+  pairWithHub: (input: { baseUrl: string; code: string }) => Promise<void>;
+  revokeGrant: (hubInstallId: string) => Promise<void>;
+};
+
+type PanelModule = {
+  ExecutorMachinePanel: (props?: { controller?: Controller }) => unknown;
+  ExecutorMachinePanelView: (props: Record<string, unknown>) => unknown;
+  createExecutorMachineController: (initial: State, deps: Deps) => Controller;
+  emptyExecutorMachineState: () => State;
+  LOCAL_MODE_NOTICE: string;
+};
+
+type Call = { method: string; path: string; body: unknown };
+
+const PANEL_URL = new URL(
+  "../src/features/settings/components/executor-machine-panel.tsx",
+  import.meta.url,
+);
+
+const LOCAL: ApiTarget = { kind: "local", port: 8888 };
+const REMOTE: ApiTarget = {
+  kind: "remote",
+  profileId: "office",
+  baseUrl: "https://studio.example.com",
+};
+
+function loadPanel(target: ApiTarget = LOCAL): PanelModule {
+  return loadWithStubs<PanelModule>(PANEL_URL, {
+    react: React,
+    "react/jsx-runtime": jsxRuntime,
+    "@/features/auth": {
+      authFetch: async () => {
+        throw new Error("the default authFetch must not run in these tests");
+      },
+    },
+    "@/lib/api-base": {
+      getApiTarget: () => target,
+    },
+    "@/components/ui/button": {
+      Button: (props: Record<string, unknown>) =>
+        createElement(
+          "button",
+          {
+            type: "button",
+            disabled: props.disabled,
+            "aria-pressed": props["aria-pressed"],
+            onClick: props.onClick,
+          },
+          props.children as never,
+        ),
+    },
+    "@/components/ui/input": {
+      Input: (props: Record<string, unknown>) =>
+        createElement("input", {
+          id: props.id,
+          type: props.type ?? "text",
+          value: props.value as string,
+          onChange: props.onChange,
+        }),
+    },
+    "@/components/ui/label": {
+      Label: (props: { children?: unknown }) =>
+        createElement("span", null, props.children as never),
+    },
+  });
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function fakeFetch(handle: (call: Call) => Response) {
+  const calls: Call[] = [];
+  const fetch = async (path: string, init?: RequestInit): Promise<Response> => {
+    const raw = typeof init?.body === "string" ? init.body : undefined;
+    const call: Call = {
+      method: (init?.method ?? "GET").toUpperCase(),
+      path,
+      body: raw === undefined ? undefined : JSON.parse(raw),
+    };
+    calls.push(call);
+    return handle(call);
+  };
+  return { fetch, calls };
+}
+
+function installId(seed: string): string {
+  return seed.repeat(64).slice(0, 64);
+}
+
+function controllerFor(module: PanelModule, fetch: Deps["fetch"], target = LOCAL) {
+  return module.createExecutorMachineController(module.emptyExecutorMachineState(), {
+    fetch,
+    getTarget: () => target,
+  });
+}
+
+function viewProps(panel: PanelModule, overrides: Record<string, unknown> = {}) {
+  return {
+    state: panel.emptyExecutorMachineState(),
+    activeTarget: LOCAL,
+    busy: false,
+    error: null,
+    hubUrl: "",
+    code: "",
+    onRoleChange: () => undefined,
+    onGenerateCode: () => undefined,
+    onRevokeNode: () => undefined,
+    onHubUrlChange: () => undefined,
+    onCodeChange: () => undefined,
+    onPair: () => undefined,
+    onRevokeGrant: () => undefined,
+    ...overrides,
+  };
+}
+
+test("the role renders from GET and a change is saved with PUT", async () => {
+  const panel = loadPanel();
+  let stored: Role = "main";
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/role" && call.method === "GET") {
+      return json({ role: stored });
+    }
+    if (call.path === "/api/executor/role" && call.method === "PUT") {
+      stored = (call.body as { role: Role }).role;
+      return json({ role: stored });
+    }
+    if (call.path === "/api/executor/identity") {
+      return json({ install_id: installId("a"), public_key: "public", role: stored });
+    }
+    if (call.path === "/api/executor/nodes") return json([]);
+    if (call.path === "/api/executor/grants") return json([]);
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = controllerFor(panel, wire.fetch);
+
+  await controller.load();
+  assert.equal(controller.getState().role, "main");
+  assert.equal(controller.getState().installIdPrefix, "a".repeat(12));
+
+  await controller.setRole("node");
+  assert.equal(controller.getState().role, "node");
+  const put = wire.calls.find((call) => call.method === "PUT");
+  assert.deepEqual(put?.body, { role: "node" });
+  assert.equal(wire.calls.at(-1)?.path, "/api/executor/grants");
+
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state: controller.getState(),
+        hubUrl: "https://studio.example.com",
+        code: "",
+      }),
+    ),
+  );
+  assert.match(html, /This machine/);
+  assert.match(html, /Node/);
+  assert.match(html, /Hub URL/);
+  assert.match(html, /Pair with hub/);
+});
+
+test("the main view issues a code, lists a paired machine, and revokes it", async () => {
+  const panel = loadPanel();
+  const node: PairedNode = {
+    node_install_id: installId("b"),
+    display_name: "Workshop laptop",
+    paired_at: 1,
+    revoked_at: null,
+  };
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/role") return json({ role: "main" });
+    if (call.path === "/api/executor/identity") {
+      return json({ install_id: installId("a"), public_key: "public", role: "main" });
+    }
+    if (call.path === "/api/executor/nodes" && call.method === "GET") return json([node]);
+    if (call.path === "/api/executor/pairing-codes" && call.method === "POST") {
+      return json({ code: "one-time-code", expiresAt: Date.now() + 600_000 });
+    }
+    if (
+      call.path === `/api/executor/nodes/${node.node_install_id}` &&
+      call.method === "DELETE"
+    ) {
+      return json({ revoked: true });
+    }
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = controllerFor(panel, wire.fetch);
+
+  await controller.load();
+  await controller.generatePairingCode();
+  assert.equal(controller.getState().pairingCode?.code, "one-time-code");
+  assert.equal(controller.getState().nodes.length, 1);
+
+  await controller.revokeNode(node.node_install_id);
+  assert.notEqual(controller.getState().nodes[0]?.revoked_at, null);
+  assert.equal(
+    wire.calls.at(-1)?.path,
+    `/api/executor/nodes/${node.node_install_id}`,
+  );
+
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state: controller.getState(),
+        error: null,
+      }),
+    ),
+  );
+  assert.match(html, /Generate pairing code/);
+  assert.match(html, /one-time-code/);
+  assert.match(html, /Expires at/);
+  assert.match(html, /Workshop laptop/);
+  assert.match(html, new RegExp("b".repeat(12)));
+  assert.match(html, /Revoked/);
+  assert.doesNotMatch(html, /private/i);
+});
+
+test("the node view submits a hub URL and code, then lists and revokes the grant", async () => {
+  const panel = loadPanel();
+  const grant: PairedHub = {
+    hub_install_id: installId("c"),
+    base_url: "https://hub.example.com",
+    paired_at: 2,
+    revoked_at: null,
+  };
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/role") return json({ role: "node" });
+    if (call.path === "/api/executor/identity") {
+      return json({ install_id: installId("a"), public_key: "public", role: "node" });
+    }
+    if (call.path === "/api/executor/grants" && call.method === "GET") return json([]);
+    if (call.path === "/api/executor/grants" && call.method === "POST") return json(grant);
+    if (
+      call.path === `/api/executor/grants/${grant.hub_install_id}` &&
+      call.method === "DELETE"
+    ) {
+      return json({ revoked: true });
+    }
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = controllerFor(panel, wire.fetch);
+
+  await controller.load();
+  assert.equal(controller.getState().role, "node");
+
+  await controller.pairWithHub({
+    baseUrl: "  https://hub.example.com  ",
+    code: "  paired-code  ",
+  });
+  const post = wire.calls.find((call) => call.method === "POST");
+  assert.deepEqual(post?.body, {
+    baseUrl: "https://hub.example.com",
+    code: "paired-code",
+  });
+  assert.deepEqual(controller.getState().grants, [grant]);
+
+  await controller.revokeGrant(grant.hub_install_id);
+  assert.notEqual(controller.getState().grants[0]?.revoked_at, null);
+  assert.equal(
+    wire.calls.at(-1)?.path,
+    `/api/executor/grants/${grant.hub_install_id}`,
+  );
+
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state: controller.getState(),
+        hubUrl: "https://hub.example.com",
+        code: "",
+      }),
+    ),
+  );
+  assert.match(html, /Pairing code/);
+  assert.match(html, /Paired hubs/);
+  assert.match(html, /https:\/\/hub\.example\.com/);
+  assert.match(html, /Revoked/);
+});
+
+test("an unverified hub (502) and a refused code (400) show distinct messages", async () => {
+  const panel = loadPanel();
+  const unreachable = fakeFetch(() =>
+    json({ detail: "The hub could not be reached." }, 502),
+  );
+  const unreachableController = controllerFor(panel, unreachable.fetch);
+  await assert.rejects(
+    unreachableController.pairWithHub({
+      baseUrl: "https://hub.example.com",
+      code: "code",
+    }),
+    /could not be verified or reached/,
+  );
+
+  const refused = fakeFetch(() =>
+    json({ detail: "The hub refused the pairing code." }, 400),
+  );
+  const refusedController = controllerFor(panel, refused.fetch);
+  await assert.rejects(
+    refusedController.pairWithHub({
+      baseUrl: "https://hub.example.com",
+      code: "code",
+    }),
+    /refused that pairing code/,
+  );
+
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state: { ...panel.emptyExecutorMachineState(), role: "node" },
+        error: panel.LOCAL_MODE_NOTICE,
+      }),
+    ),
+  );
+  assert.match(html, /role="alert"/);
+  assert.match(html, /Switch to Local mode/);
+});
+
+test("a remote target shows the local-mode notice and makes no calls", async () => {
+  const panel = loadPanel(REMOTE);
+  let called = false;
+  const wire = fakeFetch(() => {
+    called = true;
+    return json({});
+  });
+  const controller = controllerFor(panel, wire.fetch, REMOTE);
+
+  await controller.load();
+  assert.equal(called, false);
+  assert.deepEqual(wire.calls, []);
+
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        activeTarget: REMOTE,
+        state: { ...panel.emptyExecutorMachineState(), role: "main" },
+      }),
+    ),
+  );
+  assert.match(html, /Switch to Local mode on this machine to pair it/);
+  assert.doesNotMatch(html, /Generate pairing code/);
+  assert.doesNotMatch(html, /Main machine/);
+  assert.doesNotMatch(html, /Pair with hub/);
+
+  const mounted = renderToStaticMarkup(
+    createElement(panel.ExecutorMachinePanel as never, { controller }),
+  );
+  assert.match(mounted, /Switch to Local mode on this machine to pair it/);
+  assert.equal(called, false);
+});
+
+test("the Remote and LAN tab mounts the executor machine panel", () => {
+  const tab = readFileSync(
+    new URL("../src/features/settings/tabs/remote-lan-tab.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(tab, /import \{ ExecutorMachinePanel \}/);
+  assert.match(tab, /<ConnectionProfilesPanel\s*\/>[\s\S]{0,120}<ExecutorMachinePanel\s*\/>/);
+});
