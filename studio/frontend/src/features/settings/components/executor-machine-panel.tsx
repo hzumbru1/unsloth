@@ -5,9 +5,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { authFetch } from "@/features/auth";
-import { getApiTarget } from "@/lib/api-base";
+import { getApiTarget, subscribeApiTarget } from "@/lib/api-base";
 import type { ApiTarget } from "@/lib/api-target";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 export type ExecutorRole = "main" | "node";
 
@@ -137,6 +137,11 @@ export function createExecutorMachineController(
 
   const getState = (): ExecutorMachineState => copyState(state);
 
+  // The target can change after load(); a remote target serves another machine.
+  function targetIsRemote(): boolean {
+    return deps.getTarget().kind === "remote";
+  }
+
   async function refreshNodes(): Promise<void> {
     const response = await deps.fetch("/api/executor/nodes");
     if (!response.ok) throw actionFailure("Loading paired machines", response.status);
@@ -151,7 +156,7 @@ export function createExecutorMachineController(
 
   async function load(): Promise<void> {
     // A remote target serves another machine's UI; never ask it about this machine.
-    if (deps.getTarget().kind === "remote") return;
+    if (targetIsRemote()) return;
 
     const roleResponse = await deps.fetch("/api/executor/role");
     if (!roleResponse.ok) throw actionFailure("Loading the machine role", roleResponse.status);
@@ -174,6 +179,7 @@ export function createExecutorMachineController(
   }
 
   async function setRole(role: ExecutorRole): Promise<void> {
+    if (targetIsRemote()) return;
     const response = await deps.fetch("/api/executor/role", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -192,6 +198,7 @@ export function createExecutorMachineController(
   }
 
   async function generatePairingCode(): Promise<void> {
+    if (targetIsRemote()) return;
     const response = await deps.fetch("/api/executor/pairing-codes", { method: "POST" });
     if (!response.ok) throw actionFailure("Issuing a pairing code", response.status);
     const pairingCode = await readJson<ExecutorPairingCode>(response);
@@ -199,6 +206,7 @@ export function createExecutorMachineController(
   }
 
   async function revokeNode(installId: string): Promise<void> {
+    if (targetIsRemote()) return;
     const response = await deps.fetch(
       `/api/executor/nodes/${encodeURIComponent(installId)}`,
       { method: "DELETE" },
@@ -215,6 +223,7 @@ export function createExecutorMachineController(
   }
 
   async function pairWithHub(input: { baseUrl: string; code: string }): Promise<void> {
+    if (targetIsRemote()) return;
     const baseUrl = trimRequired(input.baseUrl, "Enter the hub URL.");
     const code = trimRequired(input.code, "Paste the pairing code from the hub.");
     const response = await deps.fetch("/api/executor/grants", {
@@ -228,6 +237,7 @@ export function createExecutorMachineController(
   }
 
   async function revokeGrant(hubInstallId: string): Promise<void> {
+    if (targetIsRemote()) return;
     const response = await deps.fetch(
       `/api/executor/grants/${encodeURIComponent(hubInstallId)}`,
       { method: "DELETE" },
@@ -518,7 +528,11 @@ export function ExecutorMachinePanel({
     () => controller ?? createExecutorMachineController(emptyExecutorMachineState(), defaultExecutorMachineDeps()),
   );
   const [state, setState] = useState<ExecutorMachineState>(() => active.getState());
-  const [activeTarget] = useState<ApiTarget>(() => getApiTarget());
+  const activeTarget = useSyncExternalStore(
+    subscribeApiTarget,
+    getApiTarget,
+    getApiTarget,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hubUrl, setHubUrl] = useState("");

@@ -66,6 +66,13 @@ type PanelModule = {
   LOCAL_MODE_NOTICE: string;
 };
 
+type LoadedPanel = PanelModule & {
+  /** Unsubscribe callbacks captured by the fake useSyncExternalStore. */
+  subscriptions: (() => void)[];
+  listeners: Set<() => void>;
+  unsubscribeCalls: { count: number };
+};
+
 type Call = { method: string; path: string; body: unknown };
 
 const PANEL_URL = new URL(
@@ -80,9 +87,23 @@ const REMOTE: ApiTarget = {
   baseUrl: "https://studio.example.com",
 };
 
-function loadPanel(target: ApiTarget = LOCAL): PanelModule {
-  return loadWithStubs<PanelModule>(PANEL_URL, {
-    react: React,
+function loadPanel(target: ApiTarget | (() => ApiTarget) = LOCAL): LoadedPanel {
+  const readTarget = typeof target === "function" ? target : () => target;
+  const subscriptions: (() => void)[] = [];
+  const listeners = new Set<() => void>();
+  const unsubscribeCalls = { count: 0 };
+  const panel = loadWithStubs<PanelModule>(PANEL_URL, {
+    react: {
+      ...React,
+      // Subscribe during render so the test can invoke the same cleanup unmount would.
+      useSyncExternalStore: (
+        subscribe: (listener: () => void) => () => void,
+        getSnapshot: () => unknown,
+      ) => {
+        subscriptions.push(subscribe(() => undefined));
+        return getSnapshot();
+      },
+    },
     "react/jsx-runtime": jsxRuntime,
     "@/features/auth": {
       authFetch: async () => {
@@ -90,7 +111,14 @@ function loadPanel(target: ApiTarget = LOCAL): PanelModule {
       },
     },
     "@/lib/api-base": {
-      getApiTarget: () => target,
+      getApiTarget: readTarget,
+      subscribeApiTarget: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          unsubscribeCalls.count += 1;
+          listeners.delete(listener);
+        };
+      },
     },
     "@/components/ui/button": {
       Button: (props: Record<string, unknown>) =>
@@ -119,6 +147,7 @@ function loadPanel(target: ApiTarget = LOCAL): PanelModule {
         createElement("span", null, props.children as never),
     },
   });
+  return Object.assign(panel, { subscriptions, listeners, unsubscribeCalls });
 }
 
 function json(body: unknown, status = 200): Response {
@@ -409,6 +438,65 @@ test("a remote target shows the local-mode notice and makes no calls", async () 
   );
   assert.match(mounted, /Switch to Local mode on this machine to pair it/);
   assert.equal(called, false);
+});
+
+test("a target flip to remote blocks mutations and shows the local-mode notice", async () => {
+  let target: ApiTarget = LOCAL;
+  const panel = loadPanel(() => target);
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/role" && call.method === "GET") {
+      return json({ role: "main" });
+    }
+    if (call.path === "/api/executor/identity") {
+      return json({ install_id: installId("a"), public_key: "public", role: "main" });
+    }
+    if (call.path === "/api/executor/nodes" && call.method === "GET") return json([]);
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = panel.createExecutorMachineController(
+    panel.emptyExecutorMachineState(),
+    { fetch: wire.fetch, getTarget: () => target },
+  );
+
+  await controller.load();
+  assert.equal(controller.getState().role, "main");
+  const callsAfterLoad = wire.calls.length;
+
+  target = REMOTE;
+  await controller.setRole("node");
+  await controller.generatePairingCode();
+  await controller.revokeNode(installId("b"));
+  await controller.pairWithHub({ baseUrl: "https://hub.example.com", code: "code" });
+  await controller.revokeGrant(installId("c"));
+
+  assert.equal(wire.calls.length, callsAfterLoad);
+  assert.equal(controller.getState().role, "main");
+  assert.equal(controller.getState().pairingCode, null);
+
+  const html = renderToStaticMarkup(
+    createElement(panel.ExecutorMachinePanel as never, { controller }),
+  );
+  assert.match(html, /Switch to Local mode on this machine to pair it/);
+  assert.doesNotMatch(html, /Generate pairing code/);
+  assert.doesNotMatch(html, /Pair with hub/);
+  assert.equal(wire.calls.length, callsAfterLoad);
+});
+
+test("the panel unsubscribes from target changes on unmount", () => {
+  const panel = loadPanel();
+  const wire = fakeFetch(() => json({}));
+  const controller = controllerFor(panel, wire.fetch);
+
+  const html = renderToStaticMarkup(
+    createElement(panel.ExecutorMachinePanel as never, { controller }),
+  );
+  assert.match(html, /This machine/);
+  assert.equal(panel.listeners.size, 1);
+  assert.equal(panel.subscriptions.length, 1);
+
+  panel.subscriptions[0]?.();
+  assert.equal(panel.unsubscribeCalls.count, 1);
+  assert.equal(panel.listeners.size, 0);
 });
 
 test("the Remote and LAN tab mounts the executor machine panel", () => {
