@@ -495,6 +495,7 @@ from hub.routes import (
 )
 from picker.routes import templates_router as picker_templates_router
 from routes.mesh import router as mesh_router
+from routes.executor import router as executor_router
 from hub.schemas.downloads import TransportCapabilities
 from hub.utils.download_registry import (
     get_download_transport_capabilities,
@@ -2292,6 +2293,7 @@ app.include_router(llama_compat_router, tags = ["openai-compat"])
 app.include_router(preview_router, prefix = "/p", tags = ["preview"])
 app.include_router(providers_router, prefix = "/api/providers", tags = ["providers"])
 app.include_router(mesh_router, prefix = "/api/mesh", tags = ["mesh"])
+app.include_router(executor_router, prefix = "/api/executor", tags = ["executor"])
 
 app.include_router(openai_codex_auth_router, prefix = "/api/providers", tags = ["providers"])
 
