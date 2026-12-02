@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { authFetch } from "@/features/auth";
+import { getApiTarget } from "@/lib/api-base";
+import type { ApiTarget } from "@/lib/api-target";
+import { useCallback, useEffect, useState } from "react";
+
+export type ExecutorRole = "main" | "node";
+
+export interface ExecutorNode {
+  node_install_id: string;
+  display_name: string;
+  paired_at: number;
+  revoked_at: number | null;
+}
+
+export interface ExecutorGrant {
+  hub_install_id: string;
+  base_url: string;
+  paired_at: number;
+  revoked_at: number | null;
+}
+
+export interface ExecutorPairingCode {
+  code: string;
+  expiresAt: number;
+}
+
+export interface ExecutorMachineState {
+  role: ExecutorRole | null;
+  installIdPrefix: string | null;
+  pairingCode: ExecutorPairingCode | null;
+  nodes: ExecutorNode[];
+  grants: ExecutorGrant[];
+}
+
+export interface ExecutorMachineControllerDeps {
+  /** Injected so tests and embedders never touch the network. */
+  fetch: (input: string, init?: RequestInit) => Promise<Response>;
+  /** The active API target; a remote target cannot reach this machine's backend. */
+  getTarget: () => ApiTarget;
+}
+
+export interface ExecutorMachineController {
+  getState: () => ExecutorMachineState;
+  load: () => Promise<void>;
+  setRole: (role: ExecutorRole) => Promise<void>;
+  generatePairingCode: () => Promise<void>;
+  revokeNode: (installId: string) => Promise<void>;
+  pairWithHub: (input: { baseUrl: string; code: string }) => Promise<void>;
+  revokeGrant: (hubInstallId: string) => Promise<void>;
+}
+
+export const LOCAL_MODE_NOTICE =
+  "Switch to Local mode on this machine to pair it. This panel can only reach the backend of the machine it runs on.";
+
+export const HUB_UNREACHABLE_MESSAGE =
+  "The hub could not be verified or reached. Check the address and that the hub is running.";
+
+export const CODE_REFUSED_MESSAGE =
+  "The hub refused that pairing code. It may have expired or already have been used.";
+
+const INSTALL_ID_PREFIX_LENGTH = 12;
+
+export function emptyExecutorMachineState(): ExecutorMachineState {
+  return {
+    role: null,
+    installIdPrefix: null,
+    pairingCode: null,
+    nodes: [],
+    grants: [],
+  };
+}
+
+function copyState(state: ExecutorMachineState): ExecutorMachineState {
+  return {
+    role: state.role,
+    installIdPrefix: state.installIdPrefix,
+    pairingCode: state.pairingCode ? { ...state.pairingCode } : null,
+    nodes: state.nodes.map((node) => ({ ...node })),
+    grants: state.grants.map((grant) => ({ ...grant })),
+  };
+}
+
+function isExecutorRole(value: unknown): value is ExecutorRole {
+  return value === "main" || value === "node";
+}
+
+function requireExecutorRole(value: unknown): ExecutorRole {
+  if (!isExecutorRole(value)) throw new Error("The backend returned an unknown role.");
+  return value;
+}
+
+function trimRequired(value: string, message: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error(message);
+  return trimmed;
+}
+
+async function readJson<T>(response: Response): Promise<T> {
+  return (await response.json()) as T;
+}
+
+function actionFailure(action: string, status: number): Error {
+  return new Error(`${action} failed (${status}).`);
+}
+
+function pairingFailure(status: number): Error {
+  if (status === 400) return new Error(CODE_REFUSED_MESSAGE);
+  if (status === 502) return new Error(HUB_UNREACHABLE_MESSAGE);
+  return actionFailure("Pairing", status);
+}
+
+function upsertGrant(
+  grants: readonly ExecutorGrant[],
+  grant: ExecutorGrant,
+): ExecutorGrant[] {
+  const existing = grants.findIndex(
+    (candidate) => candidate.hub_install_id === grant.hub_install_id,
+  );
+  if (existing < 0) return [...grants, grant];
+  return grants.map((candidate, index) =>
+    index === existing ? { ...candidate, ...grant } : candidate,
+  );
+}
+
+/** All executor-machine reads and mutations live here; the component only renders. */
+export function createExecutorMachineController(
+  initial: ExecutorMachineState,
+  deps: ExecutorMachineControllerDeps,
+): ExecutorMachineController {
+  let state = copyState(initial);
+
+  const getState = (): ExecutorMachineState => copyState(state);
+
+  async function refreshNodes(): Promise<void> {
+    const response = await deps.fetch("/api/executor/nodes");
+    if (!response.ok) throw actionFailure("Loading paired machines", response.status);
+    state = { ...state, nodes: await readJson<ExecutorNode[]>(response) };
+  }
+
+  async function refreshGrants(): Promise<void> {
+    const response = await deps.fetch("/api/executor/grants");
+    if (!response.ok) throw actionFailure("Loading paired hubs", response.status);
+    state = { ...state, grants: await readJson<ExecutorGrant[]>(response) };
+  }
+
+  async function load(): Promise<void> {
+    // A remote target serves another machine's UI; never ask it about this machine.
+    if (deps.getTarget().kind === "remote") return;
+
+    const roleResponse = await deps.fetch("/api/executor/role");
+    if (!roleResponse.ok) throw actionFailure("Loading the machine role", roleResponse.status);
+    const role = requireExecutorRole((await readJson<{ role: string }>(roleResponse)).role);
+
+    let installIdPrefix: string | null = null;
+    try {
+      const identityResponse = await deps.fetch("/api/executor/identity");
+      if (identityResponse.ok) {
+        const identity = await readJson<{ install_id: string }>(identityResponse);
+        installIdPrefix = identity.install_id.slice(0, INSTALL_ID_PREFIX_LENGTH);
+      }
+    } catch {
+      // The identity is informative only; a missing install id must not hide the role.
+    }
+
+    state = { ...state, role, installIdPrefix };
+    if (role === "main") await refreshNodes();
+    else await refreshGrants();
+  }
+
+  async function setRole(role: ExecutorRole): Promise<void> {
+    const response = await deps.fetch("/api/executor/role", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ role }),
+    });
+    if (!response.ok) throw actionFailure("Saving the machine role", response.status);
+    const saved = requireExecutorRole((await readJson<{ role: string }>(response)).role);
+    state = {
+      ...state,
+      role: saved,
+      // A code is only meaningful for the main view and is never kept in the background.
+      pairingCode: saved === "main" ? state.pairingCode : null,
+    };
+    if (saved === "main") await refreshNodes();
+    else await refreshGrants();
+  }
+
+  async function generatePairingCode(): Promise<void> {
+    const response = await deps.fetch("/api/executor/pairing-codes", { method: "POST" });
+    if (!response.ok) throw actionFailure("Issuing a pairing code", response.status);
+    const pairingCode = await readJson<ExecutorPairingCode>(response);
+    state = { ...state, pairingCode };
+  }
+
+  async function revokeNode(installId: string): Promise<void> {
+    const response = await deps.fetch(
+      `/api/executor/nodes/${encodeURIComponent(installId)}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw actionFailure("Revoking the machine", response.status);
+    const { revoked } = await readJson<{ revoked: boolean }>(response);
+    if (!revoked) return;
+    state = {
+      ...state,
+      nodes: state.nodes.map((node) =>
+        node.node_install_id === installId ? { ...node, revoked_at: Date.now() } : node,
+      ),
+    };
+  }
+
+  async function pairWithHub(input: { baseUrl: string; code: string }): Promise<void> {
+    const baseUrl = trimRequired(input.baseUrl, "Enter the hub URL.");
+    const code = trimRequired(input.code, "Paste the pairing code from the hub.");
+    const response = await deps.fetch("/api/executor/grants", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ baseUrl, code }),
+    });
+    if (!response.ok) throw pairingFailure(response.status);
+    const grant = await readJson<ExecutorGrant>(response);
+    state = { ...state, grants: upsertGrant(state.grants, grant) };
+  }
+
+  async function revokeGrant(hubInstallId: string): Promise<void> {
+    const response = await deps.fetch(
+      `/api/executor/grants/${encodeURIComponent(hubInstallId)}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw actionFailure("Revoking the hub", response.status);
+    const { revoked } = await readJson<{ revoked: boolean }>(response);
+    if (!revoked) return;
+    state = {
+      ...state,
+      grants: state.grants.map((grant) =>
+        grant.hub_install_id === hubInstallId ? { ...grant, revoked_at: Date.now() } : grant,
+      ),
+    };
+  }
+
+  return {
+    getState,
+    load,
+    setRole,
+    generatePairingCode,
+    revokeNode,
+    pairWithHub,
+    revokeGrant,
+  };
+}
+
+export function defaultExecutorMachineDeps(): ExecutorMachineControllerDeps {
+  return {
+    fetch: (input, init) => authFetch(input, init),
+    getTarget: () => getApiTarget(),
+  };
+}
+
+function installIdLabel(installId: string): string {
+  return installId.slice(0, INSTALL_ID_PREFIX_LENGTH);
+}
+
+function expiryLabel(expiresAt: number): string {
+  return new Date(expiresAt).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+interface ExecutorMachinePanelViewProps {
+  state: ExecutorMachineState;
+  activeTarget: ApiTarget;
+  busy: boolean;
+  error: string | null;
+  hubUrl: string;
+  code: string;
+  onRoleChange: (role: ExecutorRole) => void;
+  onGenerateCode: () => void;
+  onRevokeNode: (installId: string) => void;
+  onHubUrlChange: (value: string) => void;
+  onCodeChange: (value: string) => void;
+  onPair: () => void;
+  onRevokeGrant: (hubInstallId: string) => void;
+}
+
+export function ExecutorMachinePanelView({
+  state,
+  activeTarget,
+  busy,
+  error,
+  hubUrl,
+  code,
+  onRoleChange,
+  onGenerateCode,
+  onRevokeNode,
+  onHubUrlChange,
+  onCodeChange,
+  onPair,
+  onRevokeGrant,
+}: ExecutorMachinePanelViewProps) {
+  return (
+    <section className="flex flex-col gap-3 py-3" data-settings-section="executor-machine">
+      <div className="flex flex-col gap-1">
+        <h2 className="text-sm font-medium text-foreground">This machine</h2>
+        <p className="text-xs text-muted-foreground leading-snug">
+          A main machine issues a one-time code. A node redeems that code to let the main
+          machine use its work. Pairing only records the grant; nothing runs yet.
+        </p>
+      </div>
+
+      {activeTarget.kind === "remote" ? (
+        <p className="text-xs text-muted-foreground" role="status">
+          {LOCAL_MODE_NOTICE}
+        </p>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2">
+            <div className="flex min-w-0 flex-col">
+              <span className="text-xs text-muted-foreground">Role</span>
+              <span className="text-sm font-medium text-foreground">
+                {state.role === null
+                  ? "Loading…"
+                  : state.role === "main"
+                    ? "Main machine"
+                    : "Node"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2" role="group" aria-label="Machine role">
+              <Button
+                variant={state.role === "main" ? "dark" : "muted"}
+                size="sm"
+                aria-pressed={state.role === "main"}
+                disabled={busy || state.role === null}
+                onClick={() => onRoleChange("main")}
+              >
+                Main machine
+              </Button>
+              <Button
+                variant={state.role === "node" ? "dark" : "muted"}
+                size="sm"
+                aria-pressed={state.role === "node"}
+                disabled={busy || state.role === null}
+                onClick={() => onRoleChange("node")}
+              >
+                Node
+              </Button>
+            </div>
+          </div>
+
+          {state.installIdPrefix ? (
+            <p className="text-xs text-muted-foreground">
+              Install ID <code className="font-mono">{state.installIdPrefix}…</code>
+            </p>
+          ) : null}
+
+          {error ? (
+            <p className="text-xs text-destructive" role="alert">
+              {error}
+            </p>
+          ) : null}
+
+          {state.role === null ? (
+            <p className="text-xs text-muted-foreground">Loading this machine…</p>
+          ) : state.role === "main" ? (
+            <>
+              <div className="flex flex-col gap-2 rounded-lg border border-border/60 px-3 py-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-col">
+                    <span className="text-sm font-medium text-foreground">Pairing code</span>
+                    <span className="text-xs text-muted-foreground">
+                      Single use, expires in ten minutes, and shown only once.
+                    </span>
+                  </div>
+                  <Button variant="dark" size="sm" onClick={onGenerateCode} disabled={busy}>
+                    Generate pairing code
+                  </Button>
+                </div>
+                {state.pairingCode ? (
+                  <div className="flex flex-wrap items-baseline gap-2" role="status">
+                    <code
+                      className="rounded bg-background px-2 py-1 font-mono text-sm text-foreground"
+                      data-testid="pairing-code"
+                    >
+                      {state.pairingCode.code}
+                    </code>
+                    <span className="text-xs text-muted-foreground">
+                      Expires at {expiryLabel(state.pairingCode.expiresAt)}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <h3 className="text-sm font-medium text-foreground">Paired machines</h3>
+                {state.nodes.length > 0 ? (
+                  <ul className="flex flex-col gap-2">
+                    {state.nodes.map((node) => (
+                      <li
+                        key={node.node_install_id}
+                        className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 px-3 py-2"
+                      >
+                        <div className="flex min-w-0 flex-1 flex-col">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {node.display_name}
+                          </span>
+                          <span className="truncate font-mono text-xs text-muted-foreground">
+                            {installIdLabel(node.node_install_id)}
+                          </span>
+                        </div>
+                        {node.revoked_at !== null ? (
+                          <span className="text-xs text-muted-foreground">Revoked</span>
+                        ) : (
+                          <Button
+                            variant="muted"
+                            size="sm"
+                            onClick={() => onRevokeNode(node.node_install_id)}
+                            disabled={busy}
+                          >
+                            Revoke
+                          </Button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    No machines paired yet. Generate a code and enter it on the node.
+                  </p>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="executor-hub-url">Hub URL</Label>
+                  <Input
+                    id="executor-hub-url"
+                    type="url"
+                    value={hubUrl}
+                    onChange={(event) => onHubUrlChange(event.target.value)}
+                    placeholder="https://studio.example.com"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="executor-pairing-code-input">Pairing code</Label>
+                  <Input
+                    id="executor-pairing-code-input"
+                    value={code}
+                    onChange={(event) => onCodeChange(event.target.value)}
+                    placeholder="Paste the code from the main machine"
+                  />
+                </div>
+                <div>
+                  <Button variant="dark" size="sm" onClick={onPair} disabled={busy}>
+                    Pair with hub
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <h3 className="text-sm font-medium text-foreground">Paired hubs</h3>
+                {state.grants.length > 0 ? (
+                  <ul className="flex flex-col gap-2">
+                    {state.grants.map((grant) => (
+                      <li
+                        key={grant.hub_install_id}
+                        className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 px-3 py-2"
+                      >
+                        <div className="flex min-w-0 flex-1 flex-col">
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {grant.base_url}
+                          </span>
+                          <span className="truncate font-mono text-xs text-muted-foreground">
+                            {installIdLabel(grant.hub_install_id)}
+                          </span>
+                        </div>
+                        {grant.revoked_at !== null ? (
+                          <span className="text-xs text-muted-foreground">Revoked</span>
+                        ) : (
+                          <Button
+                            variant="muted"
+                            size="sm"
+                            onClick={() => onRevokeGrant(grant.hub_install_id)}
+                            disabled={busy}
+                          >
+                            Revoke
+                          </Button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    No hubs paired yet. Enter the hub URL and the code it generated.
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+export function ExecutorMachinePanel({
+  controller,
+}: {
+  controller?: ExecutorMachineController;
+} = {}) {
+  const [active] = useState<ExecutorMachineController>(
+    () => controller ?? createExecutorMachineController(emptyExecutorMachineState(), defaultExecutorMachineDeps()),
+  );
+  const [state, setState] = useState<ExecutorMachineState>(() => active.getState());
+  const [activeTarget] = useState<ApiTarget>(() => getApiTarget());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [hubUrl, setHubUrl] = useState("");
+  const [code, setCode] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      setBusy(true);
+      try {
+        await active.load();
+        if (!cancelled) setState(active.getState());
+      } catch (cause) {
+        if (!cancelled) {
+          setError(cause instanceof Error ? cause.message : String(cause));
+        }
+      } finally {
+        if (!cancelled) setBusy(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [active]);
+
+  const run = useCallback(
+    (action: () => unknown | Promise<unknown>) => {
+      void (async () => {
+        setBusy(true);
+        setError(null);
+        try {
+          await action();
+          setState(active.getState());
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : String(cause));
+        } finally {
+          setBusy(false);
+        }
+      })();
+    },
+    [active],
+  );
+
+  return (
+    <ExecutorMachinePanelView
+      state={state}
+      activeTarget={activeTarget}
+      busy={busy}
+      error={error}
+      hubUrl={hubUrl}
+      code={code}
+      onRoleChange={(role) => run(() => active.setRole(role))}
+      onGenerateCode={() => run(() => active.generatePairingCode())}
+      onRevokeNode={(installId) => run(() => active.revokeNode(installId))}
+      onHubUrlChange={setHubUrl}
+      onCodeChange={setCode}
+      onPair={() =>
+        run(async () => {
+          await active.pairWithHub({ baseUrl: hubUrl, code });
+          setHubUrl("");
+          setCode("");
+        })
+      }
+      onRevokeGrant={(hubInstallId) => run(() => active.revokeGrant(hubInstallId))}
+    />
+  );
+}
