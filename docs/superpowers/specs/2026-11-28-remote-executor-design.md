@@ -156,15 +156,17 @@ The choice sets defaults, not a life sentence:
 
 ### Registration and grant
 
-1. On the node: enable "Allow execution from a hub". Studio generates a node
-   keypair, keeps the private key in the OS keystore, and shows a short
-   one-time pairing code.
-2. On the hub: add the node by code. The hub learns the node's public key and
-   install id; the node records the hub's install id and public key.
-3. The node opens an outbound authenticated channel to the hub (WebSocket over
-   the same origin the pairing already verified), and keeps it alive with
-   heartbeats.
-4. Capabilities travel on connect and on change: OS, shell, available tools,
+1. On the hub: enable "Allow machines to pair". The hub shows a short one-time
+   code (ten minutes, single use) and keeps its own keypair as the hub identity.
+2. On the node: enter the hub's address (verified like any hub profile) and the
+   code. The node sends its install id, public key, and display name **outbound**
+   to the hub, so a machine behind NAT never needs an inbound port.
+3. The hub validates the code, records the node (install id, public key, name),
+   and returns its own install id and public key.
+4. The node records the grant locally. Either side can revoke it later.
+5. The node opens an outbound authenticated channel to the hub (the pairing
+   verified the exact origin), and keeps it alive with heartbeats.
+6. Capabilities travel on connect and on change: OS, shell, available tools,
    sandbox availability, permission ceiling, working folders, version.
 
 A grant is one node ↔ one hub. Revoking on the node drops the channel and
