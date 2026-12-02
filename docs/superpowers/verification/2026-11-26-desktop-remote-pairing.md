@@ -545,3 +545,52 @@ Not claimed:
 - A stream whose promise never settles leaves the watcher idle; the interval
   still polls.
 - No live two-device run was performed.
+
+## Node identity and grants (2026-12-02)
+
+Plan: `docs/superpowers/plans/2026-11-28-node-identity-grants.md`.
+
+This is plan two of the executor project. It gives a machine an identity and a
+revocable pairing with another machine; it executes nothing.
+
+- **Role:** an install stores `main` (the default) or `node` at
+  `<studio_root>/share/executor/role.json`, written atomically with `0600`
+  (best-effort on Windows). `GET/PUT /api/executor/role`, session-scoped.
+- **Identity:** an Ed25519 keypair created once with `O_EXCL` at
+  `share/executor/node_key.pem` (`0600`, never rotated). `GET
+  /api/executor/identity` returns the install id and the base64 public key, never
+  the private key; the private key is excluded from the dataclass `repr`.
+- **Pairing:** the hub issues a ten-minute, single-use code stored only as
+  SHA-256. The node's own backend verifies the hub (`/api/health`, service and
+  64-hex root id, redirects refused, 8 s timeout), redeems outbound at
+  `<hub>/api/executor/pair` with its install id, public key and name, then records
+  the hub. The hub records the node and returns its identity. `/pair` is
+  unauthenticated because the node has no session yet; the one-time code is the
+  credential. Everything else is owner-only.
+- **Revocation:** each side lists and revokes its own grants; re-pairing with a
+  fresh code clears a previous revoke. The far side learns at its next contact,
+  which is plan three's channel.
+- **Panel:** "This machine" in the Settings remote/LAN tab — role selector; main
+  view issues a code and lists machines; node view takes hub URL plus code and
+  lists grants. A remote target shows "switch to Local mode" and makes no calls,
+  because a paired node's UI is served by the hub and cannot reach its own
+  backend.
+
+Evidence:
+
+- Backend: 127 passed, 2 skipped (POSIX permission assertions skip on Windows).
+- Frontend: full suite 17,859 tests, 17,848 passed, 0 failed, 11 skipped.
+- Typecheck, production build and `git diff --check` pass.
+
+Not claimed:
+
+- No channel and no execution: no command runs anywhere.
+- A revocation is not pushed to the far side yet; it applies when that side next
+  contacts.
+- No two-machine pairing was performed. Pairing tests stub the outbound call or
+  use loopback.
+- File and database permission modes are best-effort on Windows; the strict
+  assertions are POSIX-only.
+- `/api/health` publishes no key, so the hub's key is learned at pair time and
+  pinned then; there is no earlier trust anchor.
+- The panel's visual design was not reviewed in a running app.

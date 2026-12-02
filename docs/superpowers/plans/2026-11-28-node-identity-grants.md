@@ -1,6 +1,6 @@
 # Node Identity and Grants Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Let an install declare itself a main machine or a node, give a node a stable keypair, and let a hub and a node pair through a one-time code with a grant either side can revoke.
 
@@ -53,7 +53,7 @@
 - Produces: `get_install_role() -> str` (`"main"` when the file is missing), `set_install_role(role: str) -> str` (raises `ValueError` on anything else), file at `<studio_root>/share/executor/role.json` containing `{"role": "main"|"node"}`, written atomically with `0600`.
 - Produces: `GET /api/executor/role -> {"role": str}` and `PUT /api/executor/role` with body `{"role": "main"|"node"}`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 def test_role_defaults_to_main_when_absent(tmp_studio_root): ...
@@ -62,9 +62,9 @@ def test_role_rejects_unknown_values(tmp_studio_root): ...
 def test_role_route_requires_a_session(client): ...
 ```
 
-- [ ] **Step 2: Run, expect failure** — `pytest studio/backend/tests/test_install_role.py -v`.
-- [ ] **Step 3: Implement** the module (atomic write via temp file + `os.replace`, `chmod 0o600`) and the two routes with the same auth dependency `routes/mesh.py` uses.
-- [ ] **Step 4: Pass and commit**
+- [x] **Step 2: Run, expect failure** — `pytest studio/backend/tests/test_install_role.py -v`.
+- [x] **Step 3: Implement** the module (atomic write via temp file + `os.replace`, `chmod 0o600`) and the two routes with the same auth dependency `routes/mesh.py` uses.
+- [x] **Step 4: Pass and commit**
 
 ```bash
 git add studio/backend/utils/install_role.py studio/backend/routes/executor.py studio/backend/main.py studio/backend/tests/test_install_role.py
@@ -84,7 +84,7 @@ git commit -m "feat(executor): install role store and API"
 - Produces: `node_identity() -> NodeIdentity` where `NodeIdentity` has `install_id: str`, `public_key_b64: str`, and `sign(data: bytes) -> bytes`; private key at `<studio_root>/share/executor/node_key.pem` (`0600`), generated on first use with Ed25519, never rotated automatically.
 - Produces: `GET /api/executor/identity -> {"install_id": str, "public_key": str, "role": str}`; no private material.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 def test_identity_is_created_once_and_stable(tmp_studio_root): ...
@@ -93,9 +93,9 @@ def test_identity_file_is_private(tmp_studio_root): ...
 def test_identity_route_never_returns_the_private_key(client): ...  # assert "PRIVATE" not in body
 ```
 
-- [ ] **Step 2: Run, expect failure.**
-- [ ] **Step 3: Implement** with `cryptography.hazmat.primitives.asymmetric.ed25519`; read the install id from `studio_root()/share/studio_install_id` (raise a clear error if missing).
-- [ ] **Step 4: Pass and commit** — `git commit -m "feat(executor): node identity keypair"`.
+- [x] **Step 2: Run, expect failure.**
+- [x] **Step 3: Implement** with `cryptography.hazmat.primitives.asymmetric.ed25519`; read the install id from `studio_root()/share/studio_install_id` (raise a clear error if missing).
+- [x] **Step 4: Pass and commit** — `git commit -m "feat(executor): node identity keypair"`.
 
 ---
 
@@ -115,7 +115,7 @@ def test_identity_route_never_returns_the_private_key(client): ...  # assert "PR
   `record_paired_node(...) -> None`, `list_paired_nodes() -> list[...]`, `revoke_paired_node(install_id) -> bool`,
   `record_paired_hub(...)`, `list_paired_hubs()`, `revoke_paired_hub(...)`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 def test_code_is_single_use(tmp_executor_home): ...
@@ -125,9 +125,9 @@ def test_revoke_is_idempotent_and_visible(tmp_executor_home): ...
 def test_paired_nodes_and_hubs_are_separate(tmp_executor_home): ...
 ```
 
-- [ ] **Step 2: Run, expect failure.**
-- [ ] **Step 3: Implement** with the same connection helpers used by `mesh/nodes_db.py` (read that module first), one transaction per mutation, and `hashlib.sha256`.
-- [ ] **Step 4: Pass and commit** — `git commit -m "feat(executor): pairing codes and grant store"`.
+- [x] **Step 2: Run, expect failure.**
+- [x] **Step 3: Implement** with the same connection helpers used by `mesh/nodes_db.py` (read that module first), one transaction per mutation, and `hashlib.sha256`.
+- [x] **Step 4: Pass and commit** — `git commit -m "feat(executor): pairing codes and grant store"`.
 
 ---
 
@@ -148,7 +148,7 @@ def test_paired_nodes_and_hubs_are_separate(tmp_executor_home): ...
   `POST /api/executor/grants` body `{"baseUrl", "code"}` -> the recorded grant. The local backend verifies the hub with `verify_hub`, sends its identity to the hub's `/pair`, and records `paired_hubs`. Unreachable or unverifiable hub → 502; refused code → 400.
   `GET /api/executor/grants -> [...]`, `DELETE /api/executor/grants/{hub_install_id} -> {"revoked": bool}` (owner only).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 def test_hub_verify_rejects_the_wrong_service(client): ...
@@ -162,9 +162,9 @@ def test_revoked_node_is_listed_as_revoked(client): ...
 def test_non_owner_cannot_issue_a_code(client_with_viewer): ...
 ```
 
-- [ ] **Step 2: Run, expect failure.**
-- [ ] **Step 3: Implement**, validating the public key (base64 of 32 bytes) and the install id (64 hex, the same regex as `main.py:412`). Router auth is **per route**, not router-wide: every route except `/pair` takes `Depends(get_current_subject)`, and code issuing plus node/grant listing also require the owner account. The pairing response must never include private material. Use `httpx`/`urllib` with `follow_redirects=False` and the project's existing HTTP client convention.
-- [ ] **Step 4: Pass and run the neighbours** (`test_mesh_routes.py`, `test_route_prefix_guard.py`) and commit — `git commit -m "feat(executor): pair, list and revoke"`.
+- [x] **Step 2: Run, expect failure.**
+- [x] **Step 3: Implement**, validating the public key (base64 of 32 bytes) and the install id (64 hex, the same regex as `main.py:412`). Router auth is **per route**, not router-wide: every route except `/pair` takes `Depends(get_current_subject)`, and code issuing plus node/grant listing also require the owner account. The pairing response must never include private material. Use `httpx`/`urllib` with `follow_redirects=False` and the project's existing HTTP client convention.
+- [x] **Step 4: Pass and run the neighbours** (`test_mesh_routes.py`, `test_route_prefix_guard.py`) and commit — `git commit -m "feat(executor): pair, list and revoke"`.
 
 ---
 
@@ -180,10 +180,10 @@ def test_non_owner_cannot_issue_a_code(client_with_viewer): ...
 - Produces: `ExecutorMachinePanel()` — role selector; main view issues a code and lists paired nodes with revoke; node view accepts hub URL + code and lists grants with revoke.
 - **Local mode only.** When the active target is remote, this machine's UI is the hub's, so the panel cannot reach the local backend: render a short "switch to Local mode on this machine to pair it" state instead of the controls. This is a real constraint, not a missing feature.
 
-- [ ] **Step 1: Write the failing tests** — role renders and changes; main view shows a code and a node list; node view refuses an unverified URL; revoke calls the right endpoint and updates the list.
-- [ ] **Step 2: Run, expect failure.**
-- [ ] **Step 3: Implement** following `connection-profiles-panel.tsx`: a plain controller object with injected fetch/persistence, a thin component, and no data fetching inside render.
-- [ ] **Step 4: Pass and commit** — `git commit -m "feat(executor): this machine settings panel"`.
+- [x] **Step 1: Write the failing tests** — role renders and changes; main view shows a code and a node list; node view refuses an unverified URL; revoke calls the right endpoint and updates the list.
+- [x] **Step 2: Run, expect failure.**
+- [x] **Step 3: Implement** following `connection-profiles-panel.tsx`: a plain controller object with injected fetch/persistence, a thin component, and no data fetching inside render.
+- [x] **Step 4: Pass and commit** — `git commit -m "feat(executor): this machine settings panel"`.
 
 ---
 
@@ -193,5 +193,5 @@ def test_non_owner_cannot_issue_a_code(client_with_viewer): ...
 - Modify: `docs/superpowers/verification/2026-11-26-desktop-remote-pairing.md`
 - Modify: this plan (tick boxes)
 
-- [ ] **Step 1: Record what was built, the endpoints, the storage paths and permissions, and what is deliberately absent** (no execution, no channel, revocation from the other side not yet propagated).
-- [ ] **Step 2: Commit** — `git commit -m "docs: record node identity and grants"`.
+- [x] **Step 1: Record what was built, the endpoints, the storage paths and permissions, and what is deliberately absent** (no execution, no channel, revocation from the other side not yet propagated).
+- [x] **Step 2: Commit** — `git commit -m "docs: record node identity and grants"`.
