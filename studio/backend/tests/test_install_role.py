@@ -25,13 +25,16 @@ def tmp_studio_root(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _client(subject: str | None):
+def _client(subject: str | None, *, via_api_key: bool = False):
+    from auth.authentication import authenticated_via_api_key
     from routes import executor as executor_routes
 
     app = FastAPI()
     app.include_router(executor_routes.router, prefix = "/api/executor")
     if subject is not None:
         app.dependency_overrides[get_current_subject] = lambda: subject
+        # Installation-wide authority needs an interactive session, not an API key.
+        app.dependency_overrides[authenticated_via_api_key] = lambda: via_api_key
     return TestClient(app)
 
 
@@ -98,4 +101,11 @@ def test_role_route_requires_a_session(tmp_studio_root):
             401,
             403,
         )
+    assert not install_role.role_path().exists()
+
+
+def test_role_change_requires_a_ui_session(tmp_studio_root):
+    with _client("owner", via_api_key = True) as client:
+        response = client.put("/api/executor/role", json = {"role": "node"})
+        assert response.status_code == 403
     assert not install_role.role_path().exists()
