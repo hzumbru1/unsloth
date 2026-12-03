@@ -584,7 +584,7 @@ revocable pairing with another machine; it executes nothing.
 
 Evidence:
 
-- Backend: 155 passed, 2 skipped, across `test_install_role`,
+- Backend: 156 passed, 2 skipped, across `test_install_role`,
   `test_executor_identity`, `test_executor_grants_db`, `test_hub_verify`,
   `test_executor_routes`, `test_route_prefix_guard`,
   `test_route_import_fallbacks_agree` and `test_mesh_routes`. The multi-account
