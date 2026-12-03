@@ -149,15 +149,15 @@ The choice sets defaults, not a life sentence:
 - **Node** — a Studio instance with execution enabled. Registers with a hub,
   advertises capabilities, accepts tool calls, enforces policy, writes an audit
   log.
-- **Grant** — a user-approved pairing between one node and one hub. Created on
-  the node (the node shows a code the hub must present), revocable from either
-  side, and required for every call.
+- **Grant** — a user-approved pairing between one node and one hub. Created by the
+  hub (the hub shows a one-time code, the node redeems it outbound), revocable
+  from either side, and required for every call.
 - **Target** — a per-chat field naming the node, or none. Stored with the chat.
 
 ### Registration and grant
 
-1. On the hub: enable "Allow machines to pair". The hub shows a short one-time
-   code (ten minutes, single use) and keeps its own keypair as the hub identity.
+1. On the hub: issue a pairing code. The hub shows a short one-time code (ten
+   minutes, single use) and keeps its own keypair as the hub identity.
 2. On the node: enter the hub's address (verified like any hub profile) and the
    code. The node sends its install id, public key, and display name **outbound**
    to the hub, so a machine behind NAT never needs an inbound port.
@@ -229,7 +229,11 @@ Threats and the answer:
   only what the user already allowed, and can be cut off on the node.
 - **Compromised node.** It sees only what the user's own chats send; it cannot
   reach other nodes or the hub's credentials.
-- **Stolen node key.** Revoke on either side; keys rotate on re-pair.
+- **Stolen node key.** Revoke on either side. Re-pairing never silently replaces
+  a pinned key: a different key for an existing install is refused unless the
+  grant was revoked, and a key change needs explicit confirmation. Automatic
+  rotation is deferred to the channel slice, which will require proof of
+  possession.
 - **Model output trying to escape the folder.** Path checks happen on the node
   after resolution (symlinks included), not in the model's text.
 - **Confused deputy on the laptop.** A chat on a hub the laptop merely *reads*
