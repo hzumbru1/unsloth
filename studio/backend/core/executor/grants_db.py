@@ -28,6 +28,14 @@ _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_READY: set[Path] = set()
 
 
+class KeyConflictError(Exception):
+    """An install is already paired, unrevoked, under a different pinned key.
+
+    Re-pairing is how a grant is refreshed, not how its identity silently changes:
+    a caller must revoke the existing grant before a new key can take its place.
+    """
+
+
 def db_path() -> Path:
     """Install-level database holding pairing codes and both grant directions."""
     return studio_root() / "share" / "executor" / "executor.db"
@@ -105,10 +113,18 @@ def _code_hash(code: str) -> str:
 
 
 def issue_pairing_code(now_ms: int, ttl_ms: int = 600_000) -> str:
-    """Create a one-time code, store its digest, and return the raw code once."""
+    """Create a one-time code, store its digest, and return the raw code once.
+
+    Used and expired codes can never be redeemed again, so issuing a code also
+    prunes them instead of letting the table grow for the life of the install.
+    """
     code = secrets.token_urlsafe(32)
     conn = _connection()
     try:
+        conn.execute(
+            "DELETE FROM pairing_codes WHERE used_at IS NOT NULL OR expires_at <= ?",
+            (int(now_ms),),
+        )
         conn.execute(
             "INSERT INTO pairing_codes (code_hash, created_at, expires_at, used_at) VALUES (?, ?, ?, NULL)",
             (_code_hash(code), int(now_ms), int(now_ms) + int(ttl_ms)),
@@ -140,9 +156,28 @@ def redeem_pairing_code(code: str, now_ms: int) -> bool:
 def record_paired_node(
     node_install_id: str, public_key: str, display_name: str, now_ms: int
 ) -> None:
-    """Record or refresh one node grant; a fresh pairing clears an earlier revoke."""
+    """Record or refresh one node grant; a fresh pairing clears an earlier revoke.
+
+    An unrevoked grant with a different key is refused: re-pairing must not silently
+    rebind a pinned identity. The same key is idempotent, and a revoked grant may be
+    replaced by a new key.
+    """
     conn = _connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT public_key, revoked_at FROM paired_nodes WHERE node_install_id = ?",
+            (node_install_id,),
+        ).fetchone()
+        if (
+            existing is not None
+            and existing["revoked_at"] is None
+            and existing["public_key"] != public_key
+        ):
+            raise KeyConflictError(
+                "This node is already paired with a different public key; "
+                "revoke the existing grant before pairing it again."
+            )
         conn.execute(
             """
             INSERT INTO paired_nodes (node_install_id, public_key, display_name, paired_at, revoked_at)
@@ -156,6 +191,9 @@ def record_paired_node(
             (node_install_id, public_key, display_name, int(now_ms)),
         )
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -190,9 +228,28 @@ def revoke_paired_node(node_install_id: str, now_ms: int) -> bool:
 def record_paired_hub(
     hub_install_id: str, public_key: str, base_url: str, now_ms: int
 ) -> None:
-    """Record or refresh one hub grant; a fresh pairing clears an earlier revoke."""
+    """Record or refresh one hub grant; a fresh pairing clears an earlier revoke.
+
+    An unrevoked grant with a different key is refused: re-pairing must not silently
+    rebind a pinned identity. The same key is idempotent, and a revoked grant may be
+    replaced by a new key.
+    """
     conn = _connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT public_key, revoked_at FROM paired_hubs WHERE hub_install_id = ?",
+            (hub_install_id,),
+        ).fetchone()
+        if (
+            existing is not None
+            and existing["revoked_at"] is None
+            and existing["public_key"] != public_key
+        ):
+            raise KeyConflictError(
+                "This hub is already paired with a different public key; "
+                "revoke the existing grant before pairing it again."
+            )
         conn.execute(
             """
             INSERT INTO paired_hubs (hub_install_id, public_key, base_url, paired_at, revoked_at)
@@ -206,6 +263,9 @@ def record_paired_hub(
             (hub_install_id, public_key, base_url, int(now_ms)),
         )
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
