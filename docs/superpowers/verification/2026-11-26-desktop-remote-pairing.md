@@ -561,12 +561,17 @@ revocable pairing with another machine; it executes nothing.
   /api/executor/identity` returns the install id and the base64 public key, never
   the private key; the private key is excluded from the dataclass `repr`.
 - **Pairing:** the hub issues a ten-minute, single-use code stored only as
-  SHA-256. The node's own backend verifies the hub (`/api/health`, service and
-  64-hex root id, redirects refused, 8 s timeout), redeems outbound at
+  SHA-256, pruned when a new code is issued. The node's own backend verifies the
+  hub (`/api/health`, service and 64-hex root id, redirects refused, 8 s timeout;
+  credentials, paths and non-loopback `http://` refused), redeems outbound at
   `<hub>/api/executor/pair` with its install id, public key and name, then records
   the hub. The hub records the node and returns its identity. `/pair` is
   unauthenticated because the node has no session yet; the one-time code is the
-  credential. Everything else is owner-only.
+  credential. A different key for an existing, active grant is refused with 409,
+  so re-pairing cannot silently rebind a machine. Role changes, code issuance,
+  node and grant listing, pairing and revoking require the owner **and** an
+  interactive UI session; an owner API key cannot pair or mint codes. `GET
+  /identity` is session-scoped and returns public material only.
 - **Revocation:** each side lists and revokes its own grants; re-pairing with a
   fresh code clears a previous revoke. The far side learns at its next contact,
   which is plan three's channel.
@@ -574,11 +579,17 @@ revocable pairing with another machine; it executes nothing.
   view issues a code and lists machines; node view takes hub URL plus code and
   lists grants. A remote target shows "switch to Local mode" and makes no calls,
   because a paired node's UI is served by the hub and cannot reach its own
-  backend.
+  backend; every mutation re-checks the target and the panel follows live target
+  changes.
 
 Evidence:
 
-- Backend: 127 passed, 2 skipped (POSIX permission assertions skip on Windows).
+- Backend: 155 passed, 2 skipped, across `test_install_role`,
+  `test_executor_identity`, `test_executor_grants_db`, `test_hub_verify`,
+  `test_executor_routes`, `test_route_prefix_guard`,
+  `test_route_import_fallbacks_agree` and `test_mesh_routes`. The multi-account
+  route matrix reports 180 factory-covered, 16 skipped, 0 uncovered; the two new
+  object DELETEs are declared install-level, not account-scoped.
 - Frontend: full suite 17,859 tests, 17,848 passed, 0 failed, 11 skipped.
 - Typecheck, production build and `git diff --check` pass.
 
@@ -593,4 +604,10 @@ Not claimed:
   assertions are POSIX-only.
 - `/api/health` publishes no key, so the hub's key is learned at pair time and
   pinned then; there is no earlier trust anchor.
+- Neither side proves possession of its key during pairing. The hub learns the
+  node's key from the request and the node pins the hub's key from the response;
+  proof of possession is plan three's handshake.
+- A pair can half-succeed: the hub records the node before the node records the
+  hub, so a lost response leaves a hub-side grant with no node-side counterpart.
+  There is no reconciliation until the channel exists.
 - The panel's visual design was not reviewed in a running app.
