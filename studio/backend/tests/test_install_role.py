@@ -109,3 +109,13 @@ def test_role_change_requires_a_ui_session(tmp_studio_root):
         response = client.put("/api/executor/role", json = {"role": "node"})
         assert response.status_code == 403
     assert not install_role.role_path().exists()
+
+
+def test_role_change_requires_the_owner(tmp_studio_root, monkeypatch):
+    from routes import executor as executor_routes
+
+    monkeypatch.setattr(executor_routes.policy, "full_access_permitted", lambda: False)
+    with _client("member") as client:
+        response = client.put("/api/executor/role", json = {"role": "node"})
+        assert response.status_code == 403
+    assert not install_role.role_path().exists()

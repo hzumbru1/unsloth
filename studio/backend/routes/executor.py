@@ -189,7 +189,7 @@ def read_role(_current_subject: str = Depends(get_current_subject)):
 @router.put("/role", response_model = RoleResponse)
 def update_role(
     payload: RolePayload,
-    _current_subject: str = Depends(get_current_subject),
+    _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
 ):
     """Set this installation's role; the store writes it atomically and privately."""
