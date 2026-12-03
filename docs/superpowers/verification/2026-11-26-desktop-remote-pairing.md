@@ -590,7 +590,7 @@ Evidence:
   `test_route_import_fallbacks_agree` and `test_mesh_routes`. The multi-account
   route matrix reports 180 factory-covered, 16 skipped, 0 uncovered; the two new
   object DELETEs are declared install-level, not account-scoped.
-- Frontend: full suite 17,859 tests, 17,848 passed, 0 failed, 11 skipped.
+- Frontend: full suite 17,861 tests, 17,850 passed, 0 failed, 11 skipped.
 - Typecheck, production build and `git diff --check` pass.
 
 Not claimed:
