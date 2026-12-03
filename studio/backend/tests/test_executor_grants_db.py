@@ -79,11 +79,13 @@ def test_code_expires(tmp_executor_home):
     assert grants_db.redeem_pairing_code(already_expired, NOW) is False
 
     # At the expiry instant the code is no longer valid, and an expired code is not marked used.
+    # Issuing it also prunes the earlier used and expired rows, which can never be redeemed.
     at_expiry = grants_db.issue_pairing_code(NOW, ttl_ms = TTL)
     assert grants_db.redeem_pairing_code(at_expiry, NOW + TTL) is False
 
     rows = _rows("pairing_codes")
-    assert sum(row["used_at"] is not None for row in rows) == 1
+    assert len(rows) == 1
+    assert rows[0]["used_at"] is None
 
 
 def test_code_is_stored_hashed_and_never_in_the_database_bytes(tmp_executor_home):
@@ -148,12 +150,12 @@ def test_paired_nodes_and_hubs_are_separate(tmp_executor_home):
 
 def test_recording_twice_updates_instead_of_duplicating(tmp_executor_home):
     grants_db.record_paired_node(NODE_ID, PUBLIC_KEY, "old name", NOW)
-    grants_db.record_paired_node(NODE_ID, PUBLIC_KEY + "d", "new name", NOW + 50)
+    grants_db.record_paired_node(NODE_ID, PUBLIC_KEY, "new name", NOW + 50)
 
     nodes = grants_db.list_paired_nodes()
     assert len(nodes) == 1
     assert nodes[0]["display_name"] == "new name"
-    assert nodes[0]["public_key"] == PUBLIC_KEY + "d"
+    assert nodes[0]["public_key"] == PUBLIC_KEY
     assert nodes[0]["paired_at"] == NOW + 50
     assert nodes[0]["revoked_at"] is None
 
@@ -164,6 +166,69 @@ def test_recording_twice_updates_instead_of_duplicating(tmp_executor_home):
     assert len(hubs) == 1
     assert hubs[0]["base_url"] == "https://new.example"
     assert hubs[0]["paired_at"] == NOW + 50
+
+
+def test_a_different_key_cannot_silently_rebind_an_active_grant(tmp_executor_home):
+    other_key = "d" * 44
+    grants_db.record_paired_node(NODE_ID, PUBLIC_KEY, "desktop", NOW)
+
+    with pytest.raises(grants_db.KeyConflictError, match = "different public key"):
+        grants_db.record_paired_node(NODE_ID, other_key, "impostor", NOW + 10)
+
+    nodes = grants_db.list_paired_nodes()
+    assert nodes[0]["public_key"] == PUBLIC_KEY
+    assert nodes[0]["display_name"] == "desktop"
+    assert nodes[0]["paired_at"] == NOW
+
+    grants_db.record_paired_hub(HUB_ID, PUBLIC_KEY, "https://hub.example", NOW)
+    with pytest.raises(grants_db.KeyConflictError, match = "different public key"):
+        grants_db.record_paired_hub(HUB_ID, other_key, "https://hub.example", NOW + 10)
+
+    hubs = grants_db.list_paired_hubs()
+    assert hubs[0]["public_key"] == PUBLIC_KEY
+    assert hubs[0]["paired_at"] == NOW
+
+
+def test_a_revoked_grant_can_be_replaced_by_a_new_key(tmp_executor_home):
+    other_key = "d" * 44
+    grants_db.record_paired_node(NODE_ID, PUBLIC_KEY, "desktop", NOW)
+    assert grants_db.revoke_paired_node(NODE_ID, NOW + 10) is True
+
+    grants_db.record_paired_node(NODE_ID, other_key, "replaced", NOW + 20)
+    node = grants_db.list_paired_nodes()[0]
+    assert node["public_key"] == other_key
+    assert node["revoked_at"] is None
+
+    grants_db.record_paired_hub(HUB_ID, PUBLIC_KEY, "https://hub.example", NOW)
+    assert grants_db.revoke_paired_hub(HUB_ID, NOW + 10) is True
+
+    grants_db.record_paired_hub(HUB_ID, other_key, "https://hub.example", NOW + 20)
+    hub = grants_db.list_paired_hubs()[0]
+    assert hub["public_key"] == other_key
+    assert hub["revoked_at"] is None
+
+
+def test_issuing_a_code_prunes_used_and_expired_codes(tmp_executor_home):
+    used = grants_db.issue_pairing_code(NOW)
+    assert grants_db.redeem_pairing_code(used, NOW + 1) is True
+
+    # Plant an expired row directly so the next issue sees used and expired at once.
+    expired_hash = hashlib.sha256(b"expired").hexdigest()
+    conn = sqlite3.connect(grants_db.db_path())
+    try:
+        conn.execute(
+            "INSERT INTO pairing_codes (code_hash, created_at, expires_at, used_at) VALUES (?, ?, ?, NULL)",
+            (expired_hash, NOW - TTL, NOW - 1),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    fresh = grants_db.issue_pairing_code(NOW + 2)
+
+    rows = _rows("pairing_codes")
+    assert [row["code_hash"] for row in rows] == [hashlib.sha256(fresh.encode()).hexdigest()]
+    assert rows[0]["used_at"] is None
 
 
 def test_recording_again_after_revoke_regrants(tmp_executor_home):

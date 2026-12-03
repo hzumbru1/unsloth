@@ -22,10 +22,15 @@ import httpx
 _SERVICE = "Unsloth UI Backend"
 _HEALTH_PATH = "/api/health"
 _ROOT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 # The health response proves which install answers, but it deliberately does not
 # publish the key. The actual hub public key arrives in the pairing exchange.
 _HUB_KEY_UNKNOWN = ""
+
+
+class InvalidHubUrl(ValueError):
+    """The supplied hub URL is not a usable origin, so no request is made."""
 
 
 @dataclass(frozen = True)
@@ -37,15 +42,35 @@ class HubIdentity:
 
 
 def normalize_base_url(base_url: str) -> str:
-    """Trim a user-supplied origin; reject anything that is not plain http(s)."""
+    """Trim a user-supplied origin; reject anything that is not a bare https origin.
+
+    Plain ``http://`` is admitted only for loopback, so a pairing code cannot be
+    sent in clear text to a remote host. Credentials, a path, a query and a
+    fragment are all refused: only the origin is meaningful here.
+    """
     base = (base_url or "").strip().rstrip("/")
     if not base:
-        raise ValueError("Hub URL is empty.")
-    parts = urlsplit(base)
+        raise InvalidHubUrl("Hub URL is empty.")
+    try:
+        parts = urlsplit(base)
+        port = parts.port
+    except ValueError as exc:
+        raise InvalidHubUrl("Hub URL is invalid.") from exc
     if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise ValueError("Hub URL must be an http(s) origin.")
+        raise InvalidHubUrl("Hub URL must be an http(s) origin.")
+    if parts.username is not None or parts.password is not None:
+        raise InvalidHubUrl("Hub URL must not include credentials.")
+    if parts.path:
+        raise InvalidHubUrl("Hub URL must be an origin without a path.")
     if parts.query or parts.fragment:
-        raise ValueError("Hub URL must not carry a query or fragment.")
+        raise InvalidHubUrl("Hub URL must not carry a query or fragment.")
+    hostname = (parts.hostname or "").lower()
+    if not hostname:
+        raise InvalidHubUrl("Hub URL must name a host.")
+    if port is not None and not 0 < port < 65536:
+        raise InvalidHubUrl("Hub URL has an invalid port.")
+    if parts.scheme == "http" and hostname not in _LOOPBACK_HOSTS:
+        raise InvalidHubUrl("Hub URL must use https:// unless it is a loopback address.")
     return base
 
 
@@ -68,8 +93,8 @@ def verify_hub(base_url: str, timeout_s: float = 8.0) -> HubIdentity:
         raise ValueError("The Studio hub did not respond in time.") from exc
     except httpx.HTTPError as exc:
         raise ValueError(f"Could not reach the Studio hub: {exc}") from exc
-    except (UnicodeError, ValueError) as exc:
-        raise ValueError("The Studio hub URL is invalid.") from exc
+    except (UnicodeError, ValueError, httpx.InvalidURL) as exc:
+        raise InvalidHubUrl("The Studio hub URL is invalid.") from exc
 
     # A 3xx is a refusal, not something to follow: the code must go to the origin
     # that answered the health check.

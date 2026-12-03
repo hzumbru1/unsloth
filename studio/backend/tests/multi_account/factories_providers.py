@@ -10,6 +10,8 @@ WINDOW_MODEL = "prov-window-model"
 CODEX_PROVIDER_ID = "prov-codex-config"
 CODEX_FLOW_ID = "prov-codex-flow"
 MCP_SERVER_ID = "prov-mcp-server"
+MESH_PROVIDER_ID = "prov-mesh-node"
+MESH_MODEL = "prov-mesh-model"
 PROMPT_ENTRY_ID = "prov-prompt-entry"
 PROMPT_LIST_ID = "prov-prompt-list"
 RETIRABLE_USERNAME = "prov-retirable"
@@ -198,6 +200,31 @@ def seed_mcp_refresh(account) -> dict[str, str]:
     return {"server_id": MCP_SERVER_ID}
 
 
+@seeder("prov-mesh-node")
+def seed_mesh_node(account) -> dict[str, str]:
+    from mesh import nodes_db
+    from storage import providers_db
+    from utils.account_context import run_as
+
+    def _seed() -> None:
+        providers_db.delete_provider(MESH_PROVIDER_ID)
+        providers_db.create_provider(
+            MESH_PROVIDER_ID,
+            "custom",
+            SENTINEL,
+            "http://127.0.0.1:9/v1",
+            models = [MESH_MODEL],
+            available_models = [MESH_MODEL],
+        )
+        # Disabled keeps probe and lifecycle management local: no outbound call is made.
+        providers_db.update_provider(MESH_PROVIDER_ID, is_enabled = False)
+        nodes_db.delete_registration(MESH_PROVIDER_ID)
+        nodes_db.register_node(MESH_PROVIDER_ID, None)
+
+    run_as(account, _seed)
+    return {"node_id": f"studio-node:{MESH_PROVIDER_ID}"}
+
+
 @seeder("prov-prompt-entry")
 def seed_prompt_entry(account) -> dict[str, str]:
     from storage import studio_db
@@ -347,6 +374,16 @@ FACTORIES = {
     ),
     "routes.mcp_servers:POST:/{server_id}/refresh": Factory(
         "prov-mcp-refresh", fragment = '"ok":false'
+    ),
+    "routes.mesh:POST:/nodes/{node_id}/probe": Factory(
+        "prov-mesh-node", fragment = '"health":"disabled"'
+    ),
+    "routes.mesh:POST:/nodes/{node_id}/models/{action}": Factory(
+        "prov-mesh-node",
+        {"model": MESH_MODEL},
+        success = 409,
+        fragment = "disabled",
+        extra_params = {"action": "load"},
     ),
     "routes.prompts:PUT:/entries/{entry_id}": Factory(
         "prov-prompt-entry",

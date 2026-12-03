@@ -23,9 +23,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from auth import policy
-from auth.authentication import get_current_subject
+from auth.authentication import get_current_subject, require_ui_session
 from core.executor import grants_db
-from core.executor.hub_verify import HubIdentity, normalize_base_url, verify_hub
+from core.executor.hub_verify import (
+    HubIdentity,
+    InvalidHubUrl,
+    normalize_base_url,
+    verify_hub,
+)
 from core.executor.identity import NodeIdentity, node_identity
 from utils.install_role import get_install_role, set_install_role
 
@@ -143,7 +148,7 @@ def _pair_with_hub(base_url: str, code: str, identity: NodeIdentity) -> HubIdent
         raise HTTPException(
             status_code = 502, detail = "The hub could not be reached."
         ) from exc
-    except (UnicodeError, ValueError) as exc:
+    except (UnicodeError, ValueError, httpx.InvalidURL) as exc:
         raise HTTPException(status_code = 502, detail = "The hub URL is invalid.") from exc
 
     if response.status_code == 400:
@@ -185,6 +190,7 @@ def read_role(_current_subject: str = Depends(get_current_subject)):
 def update_role(
     payload: RolePayload,
     _current_subject: str = Depends(get_current_subject),
+    _ui_session: None = Depends(require_ui_session),
 ):
     """Set this installation's role; the store writes it atomically and privately."""
 
@@ -211,7 +217,10 @@ def read_identity(_current_subject: str = Depends(get_current_subject)):
 
 
 @router.post("/pairing-codes", response_model = PairingCodeResponse)
-def create_pairing_code(_current_subject: str = Depends(require_owner)):
+def create_pairing_code(
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
     """Issue a single-use, ten-minute code another machine can redeem."""
 
     now = _now_ms()
@@ -239,12 +248,17 @@ def pair(payload: PairPayload):
     try:
         hub = node_identity()
     except RuntimeError as exc:
-        raise HTTPException(status_code = 500, detail = str(exc)) from exc
+        raise HTTPException(
+            status_code = 500, detail = "This install's node identity is unavailable."
+        ) from exc
 
     display_name = payload.display_name.strip()[:_MAX_DISPLAY_NAME] or "Studio node"
-    grants_db.record_paired_node(
-        payload.install_id, payload.public_key, display_name, now
-    )
+    try:
+        grants_db.record_paired_node(
+            payload.install_id, payload.public_key, display_name, now
+        )
+    except grants_db.KeyConflictError as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
     return {
         "hubInstallId": hub.install_id,
         "hubPublicKey": hub.public_key_b64,
@@ -252,26 +266,47 @@ def pair(payload: PairPayload):
 
 
 @router.get("/nodes")
-def list_nodes(_current_subject: str = Depends(require_owner)):
+def list_nodes(
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
     """Nodes paired with this hub, including revoked ones for the settings view."""
 
     return grants_db.list_paired_nodes()
 
 
 @router.delete("/nodes/{install_id}", response_model = RevokedResponse)
-def revoke_node(install_id: str, _current_subject: str = Depends(require_owner)):
+def revoke_node(
+    install_id: str,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
     """Revoke one node grant; a second call reports that nothing changed."""
 
     return {"revoked": grants_db.revoke_paired_node(install_id, _now_ms())}
 
 
 @router.post("/grants")
-def create_grant(payload: GrantPayload, _current_subject: str = Depends(require_owner)):
+def create_grant(
+    payload: GrantPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
     """Verify a hub, redeem *code* there, and record the grant on this node."""
 
     try:
         base_url = normalize_base_url(payload.baseUrl)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code = 400, detail = str(exc) or "The hub URL is invalid."
+        ) from exc
+
+    try:
         verified = verify_hub(base_url)
+    except InvalidHubUrl as exc:
+        raise HTTPException(
+            status_code = 400, detail = str(exc) or "The hub URL is invalid."
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code = 502, detail = str(exc) or "The hub could not be verified."
@@ -290,9 +325,12 @@ def create_grant(payload: GrantPayload, _current_subject: str = Depends(require_
         )
 
     now = _now_ms()
-    grants_db.record_paired_hub(
-        paired.install_id, paired.public_key_b64, base_url, now
-    )
+    try:
+        grants_db.record_paired_hub(
+            paired.install_id, paired.public_key_b64, base_url, now
+        )
+    except grants_db.KeyConflictError as exc:
+        raise HTTPException(status_code = 409, detail = str(exc)) from exc
     return {
         "hub_install_id": paired.install_id,
         "public_key": paired.public_key_b64,
@@ -303,7 +341,10 @@ def create_grant(payload: GrantPayload, _current_subject: str = Depends(require_
 
 
 @router.get("/grants")
-def list_grants(_current_subject: str = Depends(require_owner)):
+def list_grants(
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
     """Hubs this node is paired with, including revoked ones."""
 
     return grants_db.list_paired_hubs()
@@ -311,7 +352,9 @@ def list_grants(_current_subject: str = Depends(require_owner)):
 
 @router.delete("/grants/{hub_install_id}", response_model = RevokedResponse)
 def revoke_grant(
-    hub_install_id: str, _current_subject: str = Depends(require_owner)
+    hub_install_id: str,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
 ):
     """Revoke one hub grant; a second call reports that nothing changed."""
 

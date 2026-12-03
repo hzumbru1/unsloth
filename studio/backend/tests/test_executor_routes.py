@@ -6,14 +6,16 @@
 from __future__ import annotations
 
 import base64
+import json
 import time
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from auth import policy
-from auth.authentication import get_current_subject
+from auth.authentication import authenticated_via_api_key, get_current_subject
 from core.executor import grants_db
 from core.executor.hub_verify import HubIdentity
 
@@ -39,13 +41,14 @@ def tmp_studio_root(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _client(subject: str | None):
+def _client(subject: str | None, *, via_api_key: bool = False):
     from routes import executor as executor_routes
 
     app = FastAPI()
     app.include_router(executor_routes.router, prefix = "/api/executor")
     if subject is not None:
         app.dependency_overrides[get_current_subject] = lambda: subject
+    app.dependency_overrides[authenticated_via_api_key] = lambda: via_api_key
     return TestClient(app)
 
 
@@ -299,3 +302,137 @@ def test_pairing_code_route_issues_a_ten_minute_code(tmp_studio_root):
 
     # The raw code is the credential; only its digest is stored.
     assert grants_db.redeem_pairing_code(body["code"], _now_ms()) is True
+
+
+def test_consequential_routes_refuse_an_api_key_session(tmp_studio_root):
+    grants_db.record_paired_hub(HUB_ID, HUB_PUBLIC_KEY, "https://hub.example", _now_ms())
+    grants_db.record_paired_node(NODE_ID, NODE_PUBLIC_KEY, "desktop", _now_ms())
+
+    with _client("owner", via_api_key = True) as client:
+        grant = client.post(
+            "/api/executor/grants",
+            json = {"baseUrl": "https://hub.example", "code": "irrelevant"},
+        )
+        revoke = client.delete(f"/api/executor/grants/{HUB_ID}")
+        role = client.put("/api/executor/role", json = {"role": "node"})
+        code = client.post("/api/executor/pairing-codes")
+        nodes = client.get("/api/executor/nodes")
+        revoke_node = client.delete(f"/api/executor/nodes/{NODE_ID}")
+
+    for response in (grant, revoke, role, code, nodes, revoke_node):
+        assert response.status_code == 403, response.text
+
+    assert grants_db.list_paired_hubs()[0]["revoked_at"] is None
+    assert grants_db.list_paired_nodes()[0]["revoked_at"] is None
+
+
+def test_pair_returns_409_when_a_different_key_rebinds_a_node(tmp_studio_root):
+    second_key = base64.b64encode(b"\x03" * 32).decode("ascii")
+
+    with _client(None) as client:
+        first = client.post(
+            "/api/executor/pair",
+            json = _node_body(grants_db.issue_pairing_code(_now_ms())),
+        )
+        body = _node_body(grants_db.issue_pairing_code(_now_ms()))
+        body["public_key"] = second_key
+        conflict = client.post("/api/executor/pair", json = body)
+
+    assert first.status_code == 200
+    assert conflict.status_code == 409
+    assert "different public key" in conflict.json()["detail"]
+    nodes = grants_db.list_paired_nodes()
+    assert len(nodes) == 1
+    assert nodes[0]["public_key"] == NODE_PUBLIC_KEY
+
+
+def test_pair_does_not_leak_the_identity_path(tmp_studio_root, monkeypatch):
+    from routes import executor as executor_routes
+
+    def broken_identity():
+        raise RuntimeError("studio install id at C:\\secret\\studio_install_id is missing")
+
+    monkeypatch.setattr(executor_routes, "node_identity", broken_identity)
+    code = grants_db.issue_pairing_code(_now_ms())
+
+    with _client(None) as client:
+        response = client.post("/api/executor/pair", json = _node_body(code))
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "This install's node identity is unavailable."}
+    assert "secret" not in response.text
+
+
+def test_outbound_pair_post_refuses_redirects_and_sends_no_private_key(
+    tmp_studio_root, monkeypatch
+):
+    from routes import executor as executor_routes
+
+    calls = {}
+
+    def fake_post(url, **kwargs):
+        calls["url"] = url
+        calls["kwargs"] = kwargs
+        return httpx.Response(
+            200, json = {"hubInstallId": HUB_ID, "hubPublicKey": HUB_PUBLIC_KEY}
+        )
+
+    monkeypatch.setattr(executor_routes.httpx, "post", fake_post)
+    identity = executor_routes.node_identity()
+
+    paired = executor_routes._pair_with_hub("https://hub.example", "one-time", identity)
+
+    assert paired.install_id == HUB_ID
+    assert calls["url"] == "https://hub.example/api/executor/pair"
+    assert calls["kwargs"]["follow_redirects"] is False
+    body = json.dumps(calls["kwargs"]["json"])
+    assert "PRIVATE KEY" not in body
+    assert "BEGIN" not in body
+    assert calls["kwargs"]["json"]["public_key"] == identity.public_key_b64
+
+
+def test_grants_post_rejects_a_hub_identity_change(tmp_studio_root, monkeypatch):
+    from routes import executor as executor_routes
+
+    monkeypatch.setattr(
+        executor_routes,
+        "verify_hub",
+        lambda _base_url: HubIdentity(install_id = HUB_ID, public_key_b64 = ""),
+    )
+    monkeypatch.setattr(
+        executor_routes,
+        "_pair_with_hub",
+        lambda *args: HubIdentity(
+            install_id = "d" * 64, public_key_b64 = HUB_PUBLIC_KEY
+        ),
+    )
+
+    with _client("owner") as client:
+        response = client.post(
+            "/api/executor/grants",
+            json = {"baseUrl": "https://hub.example", "code": "one-time"},
+        )
+
+    assert response.status_code == 502
+    assert "identity changed" in response.json()["detail"]
+    assert grants_db.list_paired_hubs() == []
+
+
+def test_grants_post_maps_an_invalid_url_to_400(tmp_studio_root, monkeypatch):
+    from routes import executor as executor_routes
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("an invalid URL must not reach the hub")
+
+    monkeypatch.setattr(executor_routes, "verify_hub", unexpected)
+    monkeypatch.setattr(executor_routes, "_pair_with_hub", unexpected)
+
+    with _client("owner") as client:
+        response = client.post(
+            "/api/executor/grants",
+            json = {"baseUrl": "http://hub.example", "code": "irrelevant"},
+        )
+
+    assert response.status_code == 400
+    assert "https://" in response.json()["detail"]
+    assert grants_db.list_paired_hubs() == []

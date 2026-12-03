@@ -106,3 +106,78 @@ def test_invalid_base_url_is_refused_before_any_request(monkeypatch, url):
 
     with pytest.raises(ValueError):
         hub_verify.verify_hub(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:password@hub.example",
+        "https://user@hub.example",
+        "https://@hub.example",
+    ],
+)
+def test_url_credentials_are_refused(url):
+    with pytest.raises(ValueError, match = "credentials"):
+        hub_verify.normalize_base_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://hub.example/base",
+        "https://hub.example/api/health",
+        "https://hub.example//nested",
+    ],
+)
+def test_url_paths_are_refused(url):
+    with pytest.raises(ValueError, match = "without a path"):
+        hub_verify.normalize_base_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://hub.example",
+        "http://hub.example:8000",
+        "http://192.168.1.10:8000",
+        "http://[2001:db8::1]:8000",
+    ],
+)
+def test_non_loopback_http_is_refused(url):
+    with pytest.raises(ValueError, match = "https://"):
+        hub_verify.normalize_base_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://[::1]:8000",
+    ],
+)
+def test_loopback_http_is_allowed(url):
+    assert hub_verify.normalize_base_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://hub.example?x=1",
+        "https://hub.example#frag",
+        "https://hub.example:99999",
+        "http://[not-ipv6",
+    ],
+)
+def test_query_fragment_and_malformed_urls_are_refused(url):
+    with pytest.raises(ValueError):
+        hub_verify.normalize_base_url(url)
+
+
+def test_invalid_url_from_the_http_client_is_reported_as_a_value_error(monkeypatch):
+    calls = _stub_get(monkeypatch, httpx.InvalidURL("bad url"))
+
+    with pytest.raises(ValueError, match = "invalid"):
+        hub_verify.verify_hub("https://hub.example")
+
+    assert calls["kwargs"]["follow_redirects"] is False

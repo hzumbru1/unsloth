@@ -403,6 +403,21 @@ def require_ui_session_for_local_commands(via_api_key: bool) -> None:
         )
 
 
+async def require_ui_session(
+    via_api_key: bool = Depends(authenticated_via_api_key),
+) -> None:
+    """Keep installation-wide authority behind an interactive UI session.
+
+    API keys and keyless callers can drive inference, but they must not change
+    this install's role, mint pairing codes, or rebind its grants.
+    """
+    if via_api_key:
+        raise HTTPException(
+            status_code = status.HTTP_403_FORBIDDEN,
+            detail = "This change requires an interactive UI session, not an API key.",
+        )
+
+
 async def allow_ambient_hf_token(via_api_key: bool = Depends(authenticated_via_api_key)) -> bool:
     """API keys get no ambient HF_TOKEN fallback, so they must send their own in X-Unsloth-HF-Token."""
     return not via_api_key

@@ -220,7 +220,17 @@ DOMAINS = (
 
 FACTORIES = merge(CORE_FACTORIES, *(domain.FACTORIES for domain in DOMAINS))
 
-SKIPPED = merge(*(domain.SKIPPED for domain in DOMAINS))
+CORE_SKIPPED = {
+    # Executor grants belong to the whole installation, not to one account's workspace.
+    "routes.executor:DELETE:/nodes/{install_id}": (
+        "install-level owner setting, not account-scoped"
+    ),
+    "routes.executor:DELETE:/grants/{hub_install_id}": (
+        "install-level owner setting, not account-scoped"
+    ),
+}
+
+SKIPPED = merge(CORE_SKIPPED, *(domain.SKIPPED for domain in DOMAINS))
 
 
 def initialize_workspaces(accounts: dict) -> None:
