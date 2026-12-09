@@ -31,6 +31,7 @@ type PairedNode = {
   max_concurrent_runs?: number;
   max_runs_per_chat?: number;
   chat_requests_per_minute?: number;
+  capabilities?: Record<string, unknown> | null;
 };
 
 type PairedHub = {
@@ -61,6 +62,14 @@ type State = {
   nodes: PairedNode[];
   grants: PairedHub[];
   nodeLimit: number | null;
+  sandboxLevel: string | null;
+  sandbox: {
+    backend: string;
+    available: boolean;
+    reason: string;
+    level: string;
+    effective_level: string;
+  } | null;
   audit: AuditEntry[] | null;
   auditNodeFilter: string | null;
 };
@@ -80,6 +89,7 @@ type Controller = {
   revokeGrant: (hubInstallId: string) => Promise<void>;
   setGrantTier: (hubInstallId: string, tier: string) => Promise<void>;
   setNodeLimit: (maxConcurrentRuns: number) => Promise<void>;
+  setSandboxLevel: (level: string) => Promise<void>;
   loadAudit: (nodeInstallId?: string | null) => Promise<void>;
 };
 
@@ -202,6 +212,21 @@ function fakeFetch(handle: (call: Call) => Response) {
 
 function installId(seed: string): string {
   return seed.repeat(64).slice(0, 64);
+}
+
+function sandboxBody(level = "high", available = true) {
+  return {
+    sandbox_level: level,
+    sandbox: {
+      backend: "bubblewrap",
+      available,
+      reason: available
+        ? "the bubblewrap live isolation probe passed"
+        : "bubblewrap is not installed",
+      level,
+      effective_level: level,
+    },
+  };
 }
 
 function controllerFor(module: PanelModule, fetch: Deps["fetch"], target = LOCAL) {
@@ -357,6 +382,9 @@ test("the node view submits a hub URL and code, then lists and revokes the grant
     if (call.path === "/api/executor/limits" && call.method === "GET") {
       return json({ max_concurrent_runs: 2 });
     }
+    if (call.path === "/api/executor/sandbox" && call.method === "GET") {
+      return json(sandboxBody());
+    }
     if (
       call.path === `/api/executor/grants/${grant.hub_install_id}` &&
       call.method === "DELETE"
@@ -369,6 +397,7 @@ test("the node view submits a hub URL and code, then lists and revokes the grant
 
   await controller.load();
   assert.equal(controller.getState().role, "node");
+  assert.equal(controller.getState().sandboxLevel, "high");
 
   await controller.pairWithHub({
     baseUrl: "  https://hub.example.com  ",
@@ -545,6 +574,15 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
     revoked_at: null,
     tier: "restricted",
     max_concurrent_runs: 1,
+    capabilities: {
+      sandbox: {
+        backend: "bubblewrap",
+        available: true,
+        reason: "the bubblewrap live isolation probe passed",
+        level: "high",
+        effective_level: "high",
+      },
+    },
   };
   const grant: PairedHub = {
     hub_install_id: installId("c"),
@@ -555,6 +593,7 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
   };
   let storedTier = "approve";
   let storedLimit = 2;
+  let storedSandbox = "high";
   const wire = fakeFetch((call) => {
     if (call.path === "/api/executor/role") return json({ role: "node" });
     if (call.path === "/api/executor/identity") {
@@ -565,6 +604,9 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
     }
     if (call.path === "/api/executor/limits" && call.method === "GET") {
       return json({ max_concurrent_runs: storedLimit });
+    }
+    if (call.path === "/api/executor/sandbox" && call.method === "GET") {
+      return json(sandboxBody(storedSandbox));
     }
     if (
       call.path === `/api/executor/grants/${grant.hub_install_id}/tier` &&
@@ -577,6 +619,10 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
       storedLimit = (call.body as { max_concurrent_runs: number }).max_concurrent_runs;
       return json({ max_concurrent_runs: storedLimit });
     }
+    if (call.path === "/api/executor/sandbox" && call.method === "PUT") {
+      storedSandbox = (call.body as { sandbox_level: string }).sandbox_level;
+      return json(sandboxBody(storedSandbox));
+    }
     throw new Error(`unexpected ${call.method} ${call.path}`);
   });
   const controller = controllerFor(panel, wire.fetch);
@@ -584,6 +630,7 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
   await controller.load();
   assert.equal(controller.getState().grants[0]?.tier, "approve");
   assert.equal(controller.getState().nodeLimit, 2);
+  assert.equal(controller.getState().sandboxLevel, "high");
 
   await controller.setGrantTier(grant.hub_install_id, "restricted");
   assert.equal(controller.getState().grants[0]?.tier, "restricted");
@@ -599,6 +646,14 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
   await assert.rejects(controller.setNodeLimit(0), /between 1 and 8/);
   await assert.rejects(controller.setNodeLimit(9), /between 1 and 8/);
 
+  await controller.setSandboxLevel("low");
+  assert.equal(controller.getState().sandboxLevel, "low");
+  const sandboxPut = wire.calls.find(
+    (call) => call.path === "/api/executor/sandbox" && call.method === "PUT",
+  );
+  assert.deepEqual(sandboxPut?.body, { sandbox_level: "low" });
+  await assert.rejects(controller.setSandboxLevel("sideways"), /Unknown sandbox level/);
+
   const nodeHtml = renderToStaticMarkup(
     createElement(
       panel.ExecutorMachinePanelView as never,
@@ -611,6 +666,8 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
   assert.match(nodeHtml, /Permission tier for https:\/\/hub\.example\.com/);
   assert.match(nodeHtml, /Restricted/);
   assert.match(nodeHtml, /Concurrent runs on this machine/);
+  assert.match(nodeHtml, /Sandbox for remote runs/);
+  assert.match(nodeHtml, /bubblewrap/);
 
   const mainHtml = renderToStaticMarkup(
     createElement(
@@ -623,6 +680,47 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
   assert.match(mainHtml, /Workshop laptop/);
   assert.match(mainHtml, /Tier: Restricted/);
   assert.match(mainHtml, /At most 1 concurrent run/);
+  assert.match(mainHtml, /Sandbox: bubblewrap · high/);
+});
+
+test("the main view names a node whose sandbox is unavailable, and stays silent for one that never advertised", () => {
+  const panel = loadPanel();
+  const nodes: PairedNode[] = [
+    {
+      node_install_id: installId("b"),
+      display_name: "Old laptop",
+      paired_at: 1,
+      revoked_at: null,
+      capabilities: {
+        sandbox: {
+          backend: "none",
+          available: false,
+          reason: "bubblewrap is not installed",
+          level: "high",
+          effective_level: "high",
+        },
+      },
+    },
+    {
+      node_install_id: installId("c"),
+      display_name: "Quiet laptop",
+      paired_at: 2,
+      revoked_at: null,
+    },
+  ];
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state: { ...panel.emptyExecutorMachineState(), role: "main", nodes },
+      }),
+    ),
+  );
+  assert.match(html, /Old laptop/);
+  assert.match(html, /Sandbox unavailable: bubblewrap is not installed/);
+  assert.match(html, /Quiet laptop/);
+  // The quiet node advertised no sandbox, so no sandbox text follows it.
+  assert.doesNotMatch(html, /Quiet laptop[\s\S]{0,400}Sandbox/);
 });
 
 test("the Remote and LAN tab mounts the executor machine panel", () => {

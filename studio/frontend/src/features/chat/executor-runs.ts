@@ -43,6 +43,12 @@ export interface ExecutorRun {
   exitCode: number | null;
   durationMs: number | null;
   truncated: boolean;
+  /** The sandbox level this run was confined at, when recorded. */
+  sandboxLevel: string | null;
+  /** The OS sandbox backend that confined this run, when recorded. */
+  sandboxBackend: string | null;
+  /** Whether the run actually executed inside the OS sandbox. */
+  osIsolated: boolean | null;
   createdAt: number | null;
   updatedAt: number | null;
   completedAt: number | null;
@@ -113,6 +119,27 @@ export function formatRunOutcome(run: ExecutorRun): string {
 }
 
 /**
+ * The sandbox line for a run: its level and whether OS confinement was
+ * actually active. Null when the run predates sandbox recording, or the
+ * run never reached the node. A run that ran without confinement says so
+ * plainly — it never reads as sandboxed.
+ */
+export function formatRunSandbox(run: ExecutorRun): string | null {
+  if (run.sandboxLevel === null && run.osIsolated === null) return null;
+  if (run.sandboxLevel === null) {
+    return run.osIsolated ? "Sandboxed" : "Not OS-sandboxed";
+  }
+  if (run.osIsolated === true) {
+    const backend = run.sandboxBackend ? ` (${run.sandboxBackend})` : "";
+    return `Sandbox ${run.sandboxLevel}${backend}`;
+  }
+  if (run.osIsolated === false) {
+    return `Sandbox ${run.sandboxLevel} — not OS-isolated`;
+  }
+  return `Sandbox ${run.sandboxLevel}`;
+}
+
+/**
  * The note shown while a run is in flight: a target change now applies to
  * the next run, never to the one already going — the running run keeps its
  * pinned node to completion. Null when no run is running.
@@ -160,6 +187,12 @@ function asRun(value: unknown): ExecutorRun | null {
     durationMs:
       typeof value.duration_ms === "number" ? value.duration_ms : null,
     truncated: value.truncated === true,
+    sandboxLevel:
+      typeof value.sandbox_level === "string" ? value.sandbox_level : null,
+    sandboxBackend:
+      typeof value.sandbox_backend === "string" ? value.sandbox_backend : null,
+    osIsolated:
+      typeof value.os_isolated === "boolean" ? value.os_isolated : null,
     createdAt: typeof value.created_at === "number" ? value.created_at : null,
     updatedAt: typeof value.updated_at === "number" ? value.updated_at : null,
     completedAt:

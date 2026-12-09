@@ -8,6 +8,7 @@ import type { ReactElement } from "react";
 import {
   createExecutorRunsController,
   formatRunOutcome,
+  formatRunSandbox,
   midRunSwitchNote,
   runStatusLabel,
   type ExecutorRun,
@@ -119,6 +120,7 @@ function ExecutorRunRow({
   nodeLabel: string;
 }): ReactElement {
   const outcome = formatRunOutcome(run);
+  const sandbox = formatRunSandbox(run);
   const showPreviewNote = run.outputPreview && run.outputChars > run.output.length;
   return (
     <div
@@ -135,6 +137,7 @@ function ExecutorRunRow({
           {outcome}
           {run.durationMs !== null ? ` · ${run.durationMs} ms` : ""}
           {` · on ${nodeLabel}`}
+          {sandbox ? ` · ${sandbox}` : ""}
         </span>
       </div>
       {run.command ? (

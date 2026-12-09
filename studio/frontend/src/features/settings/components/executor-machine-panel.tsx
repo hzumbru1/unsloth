@@ -51,6 +51,77 @@ export function isExecutorTier(value: unknown): value is ExecutorTier {
   );
 }
 
+export type ExecutorSandboxLevel = "high" | "low" | "off";
+
+export const EXECUTOR_SANDBOX_LEVELS: {
+  value: ExecutorSandboxLevel;
+  label: string;
+}[] = [
+  { value: "high", label: "High — OS sandbox required" },
+  { value: "low", label: "Low — policy jail only" },
+  { value: "off", label: "Off — no confinement (full tier only)" },
+];
+
+export function isExecutorSandboxLevel(
+  value: unknown,
+): value is ExecutorSandboxLevel {
+  return value === "high" || value === "low" || value === "off";
+}
+
+/** The label for a stored sandbox level; unknown or missing levels read as the default. */
+export function executorSandboxLevelLabel(
+  level: string | null | undefined,
+): string {
+  const found = EXECUTOR_SANDBOX_LEVELS.find(
+    (candidate) => candidate.value === level,
+  );
+  return found ? found.label : "High — OS sandbox required";
+}
+
+/** What a node advertised about its OS sandbox, when it sent a valid one. */
+export interface ExecutorSandboxCapability {
+  backend: string;
+  available: boolean;
+  reason: string;
+  level: string;
+  effective_level: string;
+}
+
+function asSandboxCapability(value: unknown): ExecutorSandboxCapability | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.backend !== "string" ||
+    typeof record.available !== "boolean" ||
+    typeof record.reason !== "string" ||
+    typeof record.level !== "string" ||
+    typeof record.effective_level !== "string"
+  ) {
+    return null;
+  }
+  return {
+    backend: record.backend,
+    available: record.available,
+    reason: record.reason,
+    level: record.level,
+    effective_level: record.effective_level,
+  };
+}
+
+/**
+ * One line for a node's advertised sandbox, or null when it never
+ * advertised one. An unavailable backend at level high means the node
+ * refuses terminal runs rather than running them unsandboxed.
+ */
+export function executorSandboxLabel(capability: unknown): string | null {
+  const sandbox = asSandboxCapability(capability);
+  if (sandbox === null) return null;
+  if (!sandbox.available) {
+    return `Sandbox unavailable: ${sandbox.reason}`;
+  }
+  return `Sandbox: ${sandbox.backend} · ${sandbox.effective_level}`;
+}
+
 export interface ExecutorNode {
   node_install_id: string;
   display_name: string;
@@ -58,6 +129,8 @@ export interface ExecutorNode {
   revoked_at: number | null;
   /** The tier the node advertises for its grant; the node's own ceiling. */
   tier?: string | null;
+  /** The node's advertised capabilities, including its OS sandbox. */
+  capabilities?: Record<string, unknown> | null;
   /** The hub's ceiling on simultaneous runs dispatched to this node. */
   max_concurrent_runs?: number;
   /** How many runs one chat may hold on this node at once. */
@@ -104,6 +177,10 @@ export interface ExecutorMachineState {
   grants: ExecutorGrant[];
   /** This node's own ceiling on simultaneous terminal runs, when known. */
   nodeLimit: number | null;
+  /** This node's OS-sandbox level for remote runs, when known. */
+  sandboxLevel: ExecutorSandboxLevel | null;
+  /** What this node's OS sandbox probe says it can actually do, when known. */
+  sandbox: ExecutorSandboxCapability | null;
   /** The audit log, newest first; null until it has loaded. */
   audit: ExecutorAuditEntry[] | null;
   /** The node the audit list is filtered to, or null for all machines. */
@@ -129,6 +206,8 @@ export interface ExecutorMachineController {
   setGrantTier: (hubInstallId: string, tier: ExecutorTier) => Promise<void>;
   /** Change this node's own ceiling on simultaneous terminal runs. */
   setNodeLimit: (maxConcurrentRuns: number) => Promise<void>;
+  /** Change this node's OS-sandbox level for remote runs. */
+  setSandboxLevel: (level: ExecutorSandboxLevel) => Promise<void>;
   /** Load the audit log, optionally for one node only. */
   loadAudit: (nodeInstallId?: string | null) => Promise<void>;
 }
@@ -152,6 +231,8 @@ export function emptyExecutorMachineState(): ExecutorMachineState {
     nodes: [],
     grants: [],
     nodeLimit: null,
+    sandboxLevel: null,
+    sandbox: null,
     audit: null,
     auditNodeFilter: null,
   };
@@ -165,6 +246,8 @@ function copyState(state: ExecutorMachineState): ExecutorMachineState {
     nodes: state.nodes.map((node) => ({ ...node })),
     grants: state.grants.map((grant) => ({ ...grant })),
     nodeLimit: state.nodeLimit,
+    sandboxLevel: state.sandboxLevel,
+    sandbox: state.sandbox === null ? null : { ...state.sandbox },
     audit: state.audit === null ? null : state.audit.map((entry) => ({ ...entry })),
     auditNodeFilter: state.auditNodeFilter,
   };
@@ -247,6 +330,21 @@ export function createExecutorMachineController(
     state = { ...state, nodeLimit: max_concurrent_runs };
   }
 
+  async function refreshSandbox(): Promise<void> {
+    const response = await deps.fetch("/api/executor/sandbox");
+    if (!response.ok) throw actionFailure("Loading the sandbox level", response.status);
+    const body = await readJson<{
+      sandbox_level: string;
+      sandbox: ExecutorSandboxCapability;
+    }>(response);
+    if (!isExecutorSandboxLevel(body.sandbox_level)) {
+      throw new Error("The backend returned an unknown sandbox level.");
+    }
+    const sandbox = asSandboxCapability(body.sandbox);
+    if (sandbox === null) throw new Error("The backend returned an unknown sandbox.");
+    state = { ...state, sandboxLevel: body.sandbox_level, sandbox };
+  }
+
   async function refreshAudit(nodeInstallId?: string | null): Promise<void> {
     // The log is informative: a hub that cannot serve it must not hide
     // the rest of the panel, so a failed read leaves the previous list.
@@ -292,6 +390,7 @@ export function createExecutorMachineController(
     else {
       await refreshGrants();
       await refreshNodeLimit();
+      await refreshSandbox();
     }
     await refreshAudit();
   }
@@ -411,6 +510,27 @@ export function createExecutorMachineController(
     state = { ...state, nodeLimit: saved.max_concurrent_runs };
   }
 
+  async function setSandboxLevel(level: ExecutorSandboxLevel): Promise<void> {
+    if (targetIsRemote()) return;
+    if (!isExecutorSandboxLevel(level)) throw new Error("Unknown sandbox level.");
+    const response = await deps.fetch("/api/executor/sandbox", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sandbox_level: level }),
+    });
+    if (!response.ok) throw actionFailure("Saving the sandbox level", response.status);
+    const saved = await readJson<{
+      sandbox_level: string;
+      sandbox: ExecutorSandboxCapability;
+    }>(response);
+    if (!isExecutorSandboxLevel(saved.sandbox_level)) {
+      throw new Error("The backend returned an unknown sandbox level.");
+    }
+    const sandbox = asSandboxCapability(saved.sandbox);
+    if (sandbox === null) throw new Error("The backend returned an unknown sandbox.");
+    state = { ...state, sandboxLevel: saved.sandbox_level, sandbox };
+  }
+
   return {
     getState,
     load,
@@ -421,6 +541,7 @@ export function createExecutorMachineController(
     revokeGrant,
     setGrantTier,
     setNodeLimit,
+    setSandboxLevel,
     loadAudit: (nodeInstallId?: string | null) => refreshAudit(nodeInstallId),
   };
 }
@@ -461,6 +582,7 @@ interface ExecutorMachinePanelViewProps {
   onGrantTierChange: (hubInstallId: string, tier: ExecutorTier) => void;
   onNodeLimitChange: (value: string) => void;
   onSaveNodeLimit: () => void;
+  onSandboxLevelChange: (level: ExecutorSandboxLevel) => void;
   onAuditNodeFilterChange: (nodeInstallId: string | null) => void;
   onRefreshAudit: () => void;
 }
@@ -483,6 +605,7 @@ export function ExecutorMachinePanelView({
   onGrantTierChange,
   onNodeLimitChange,
   onSaveNodeLimit,
+  onSandboxLevelChange,
   onAuditNodeFilterChange,
   onRefreshAudit,
 }: ExecutorMachinePanelViewProps) {
@@ -605,6 +728,9 @@ export function ExecutorMachinePanelView({
                             {typeof node.max_transfer_bytes === "number"
                               ? ` · Files up to ${formatTransferBytes(node.max_transfer_bytes)}`
                               : ""}
+                            {executorSandboxLabel(node.capabilities?.sandbox)
+                              ? ` · ${executorSandboxLabel(node.capabilities?.sandbox)}`
+                              : ""}
                           </span>
                         </div>
                         {node.revoked_at !== null ? (
@@ -677,6 +803,35 @@ export function ExecutorMachinePanelView({
                   <span className="text-xs text-muted-foreground">
                     At most this many terminal runs at once on this machine. A further
                     request waits with a visible error instead of queueing.
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="executor-sandbox-level">Sandbox for remote runs</Label>
+                  <select
+                    id="executor-sandbox-level"
+                    aria-label="Sandbox level for remote runs on this machine"
+                    value={state.sandboxLevel ?? "high"}
+                    disabled={busy}
+                    onChange={(event) => {
+                      const level = event.target.value;
+                      if (isExecutorSandboxLevel(level)) onSandboxLevelChange(level);
+                    }}
+                  >
+                    {EXECUTOR_SANDBOX_LEVELS.map((level) => (
+                      <option key={level.value} value={level.value}>
+                        {level.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-xs text-muted-foreground">
+                    {state.sandbox
+                      ? state.sandbox.available
+                        ? `OS confinement on this machine: ${state.sandbox.backend} (${state.sandbox.reason}). High refuses a run when the sandbox cannot be entered instead of running it unsandboxed.`
+                        : `OS confinement on this machine: unavailable — ${state.sandbox.reason}. High refuses remote terminal runs until a sandbox is available.`
+                      : "OS confinement on this machine is still loading."}
                   </span>
                 </div>
               </div>
@@ -901,6 +1056,7 @@ export function ExecutorMachinePanel({
       onSaveNodeLimit={() =>
         run(() => active.setNodeLimit(Number.parseInt(nodeLimitDraft, 10)))
       }
+      onSandboxLevelChange={(level) => run(() => active.setSandboxLevel(level))}
       onAuditNodeFilterChange={(nodeInstallId) =>
         run(() => active.loadAudit(nodeInstallId))
       }

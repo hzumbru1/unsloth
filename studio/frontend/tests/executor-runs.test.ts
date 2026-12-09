@@ -10,6 +10,7 @@ import test from "node:test";
 import {
   createExecutorRunsController,
   formatRunOutcome,
+  formatRunSandbox,
   isRunTerminal,
   midRunSwitchNote,
   runStatusLabel,
@@ -82,6 +83,9 @@ function executorRun(overrides: Partial<ExecutorRun> = {}): ExecutorRun {
     exitCode: 0,
     durationMs: 5,
     truncated: false,
+    sandboxLevel: "high",
+    sandboxBackend: "bubblewrap",
+    osIsolated: true,
     createdAt: 1000,
     updatedAt: 1000,
     completedAt: 1000,
@@ -128,6 +132,68 @@ test("labels and outcomes", () => {
     formatRunOutcome(interrupted),
     "Interrupted (hub_restart)",
   );
+});
+
+test("the sandbox line names the level and whether confinement was active", () => {
+  const sandboxed = executorRun({
+    sandboxLevel: "high",
+    sandboxBackend: "bubblewrap",
+    osIsolated: true,
+  });
+  assert.equal(formatRunSandbox(sandboxed), "Sandbox high (bubblewrap)");
+  const unisolated = executorRun({
+    sandboxLevel: "low",
+    sandboxBackend: null,
+    osIsolated: false,
+  });
+  assert.equal(formatRunSandbox(unisolated), "Sandbox low — not OS-isolated");
+  // A run recorded before sandbox fields existed says nothing at all.
+  const legacy = executorRun({
+    sandboxLevel: null,
+    sandboxBackend: null,
+    osIsolated: null,
+  });
+  assert.equal(formatRunSandbox(legacy), null);
+  // A level without a confinement verdict still names the level.
+  const pending = executorRun({
+    sandboxLevel: "high",
+    sandboxBackend: null,
+    osIsolated: null,
+  });
+  assert.equal(formatRunSandbox(pending), "Sandbox high");
+});
+
+test("load parses the run's sandbox fields from the hub record", async () => {
+  const calls: Call[] = [];
+  const controller = createExecutorRunsController({
+    fetch: fakeFetch(
+      {
+        [`GET ${RUNS_PATH}`]: listResponse([
+          runResponse({
+            sandbox_level: "high",
+            sandbox_backend: "bubblewrap",
+            os_isolated: true,
+          }),
+          runResponse({
+            request_id: "req-2",
+            sandbox_level: "low",
+            sandbox_backend: null,
+            os_isolated: false,
+          }),
+        ]),
+      },
+      calls,
+    ),
+  });
+  await controller.load("chat-1");
+  const [first, second] = controller.getState().runs;
+  assert.equal(first?.sandboxLevel, "high");
+  assert.equal(first?.sandboxBackend, "bubblewrap");
+  assert.equal(first?.osIsolated, true);
+  assert.equal(formatRunSandbox(first!), "Sandbox high (bubblewrap)");
+  assert.equal(second?.sandboxLevel, "low");
+  assert.equal(second?.osIsolated, false);
+  assert.equal(formatRunSandbox(second!), "Sandbox low — not OS-isolated");
 });
 
 test("mid-run switch note shows only while a run is going", () => {
