@@ -57,6 +57,8 @@ export interface ThreadRecord {
   modifiedAt?: number | null;
   /** The scheduled task whose run made this chat (server-set). */
   scheduledTaskId?: string | null;
+  /** Paired node install id this chat's execution targets, or null for plain chat. */
+  executor?: string | null;
   /** this chat's own settings, applied when it is opened; absent means the global ones. */
   settings?:
     | import("./utils/thread-scoped-settings").ThreadScopedSettings

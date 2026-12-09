@@ -562,6 +562,7 @@ import { extractTaggedText, updateThreadMessage } from "@/features/chat/utils/up
 import { useComposerPillFit } from "@/hooks/use-composer-pill-fit";
 import { useRemotePlainChat } from "@/features/chat/remote-plain-chat";
 import { RemotePlainChatNotice } from "@/features/chat/remote-plain-chat-notice";
+import { ExecutorTargetBar } from "@/features/chat/executor-target-bar";
 import { useIsMobile } from "@/hooks/use-mobile";
 import {
   COMPOSER_MIN_ROWS,
@@ -6459,6 +6460,7 @@ const Composer: FC<{
           onUseLocal={requestLocalConnection}
         />
       ) : null}
+      <ExecutorTargetBar threadId={referenceThreadId} />
       {!isDictating ? attachments : null}
       {!isDictating ? <ComposerDraftPreview text={composerText} /> : null}
       <div
