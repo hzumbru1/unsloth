@@ -96,6 +96,16 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS channel_nonces (
+            nonce TEXT,
+            node_install_id TEXT,
+            expires_at INTEGER,
+            PRIMARY KEY (nonce, node_install_id)
+        )
+        """
+    )
     conn.commit()
 
 
@@ -282,6 +292,56 @@ def update_paired_node_status(
         )
         conn.commit()
         return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def touch_node_last_seen(node_install_id: str, now_ms: int) -> bool:
+    """Refresh only one node's last-seen time; ``False`` when unknown or revoked.
+
+    The channel heartbeat calls this, so a live node stays fresh without
+    rewriting its advertisement on every beat. It never revives a revoked grant.
+    """
+    conn = _connection()
+    try:
+        cursor = conn.execute(
+            """
+            UPDATE paired_nodes
+               SET last_seen = ?
+             WHERE node_install_id = ? AND revoked_at IS NULL
+            """,
+            (int(now_ms), node_install_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def record_channel_nonce(
+    nonce: str, node_install_id: str, now_ms: int, ttl_ms: int = 600_000
+) -> bool:
+    """Claim *nonce* for one node; ``False`` when that nonce was already used.
+
+    A channel hello is accepted only with a fresh nonce, so a replayed hello
+    cannot resume another node's session. Nonces live for the same window the
+    hub accepts timestamps in, and expired ones are pruned on claim.
+    """
+    conn = _connection()
+    try:
+        conn.execute(
+            "DELETE FROM channel_nonces WHERE expires_at <= ?",
+            (int(now_ms),),
+        )
+        cursor = conn.execute(
+            """
+            INSERT OR IGNORE INTO channel_nonces (nonce, node_install_id, expires_at)
+            VALUES (?, ?, ?)
+            """,
+            (nonce, node_install_id, int(now_ms) + int(ttl_ms)),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
     finally:
         conn.close()
 

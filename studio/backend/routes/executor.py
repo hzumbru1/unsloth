@@ -11,21 +11,33 @@ never leaves this machine and is never part of a response.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import re
 import socket
 import time
+import uuid
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from auth import policy
 from auth.authentication import get_current_subject, require_ui_session
 from core.executor import grants_db
 from core.executor.capabilities import EXECUTOR_PROTOCOL_VERSION, node_capabilities
+from core.executor.channel import (
+    HEARTBEAT_TIMEOUT_S,
+    TOOL_ACK_TIMEOUT_S,
+    ChannelConnection,
+    check_hello,
+    registry,
+    tool_request_envelope,
+    validate_frame,
+)
+from core.executor.node_channel import channel_task_running, start_node_channel
 from core.executor.hub_verify import (
     HubIdentity,
     InvalidHubUrl,
@@ -112,6 +124,18 @@ class StatusRefreshResponse(BaseModel):
 class GrantPayload(BaseModel):
     baseUrl: str = Field(..., min_length = 1, max_length = 2048)
     code: str = Field(..., min_length = 1, max_length = 512)
+
+
+class ToolRequestPayload(BaseModel):
+    chat_id: str = Field(..., min_length = 1, max_length = 256)
+    tool: str = Field(..., min_length = 1, max_length = 128)
+    args: dict | None = None
+    deadline_ms: int
+    working_folder: str | None = Field(default = None, max_length = 4096)
+
+
+class ChannelStartPayload(BaseModel):
+    hub_install_id: str | None = None
 
 
 class RevokedResponse(BaseModel):
@@ -489,7 +513,329 @@ def check_target(
     the reason and blocks the action."""
     if not _is_install_id(install_id):
         raise HTTPException(status_code = 404, detail = "Executor node not found.")
-    return resolve_executor_target(install_id, _now_ms()).as_dict()
+    resolution = resolve_executor_target(install_id, _now_ms()).as_dict()
+    connection = registry.get(install_id)
+    resolution["channel_connected"] = connection is not None and connection.is_live(
+        _now_ms()
+    )
+    return resolution
+
+
+async def dispatch_tool_request(
+    node_install_id: str,
+    *,
+    chat_id: str,
+    tool: str,
+    args: dict | None = None,
+    deadline_ms: int,
+    working_folder: str | None = None,
+) -> dict:
+    """Send one tool request over a node's live channel and await its answer.
+
+    The target is resolved first (unknown/revoked/disabled/stale fail here,
+    before anything is sent), then the channel must be connected — an
+    unreachable node fails visibly with no fallback to another machine or to
+    local execution. The returned dict is the node's terminal answer
+    (``tool_reject`` in this slice: nothing runs on a node yet) or raises
+    ``TimeoutError`` when the node never answers.
+    """
+    from core.executor.targets import TargetUnavailableError
+
+    resolution = resolve_executor_target(node_install_id, _now_ms())
+    if not resolution.reachable:
+        raise TargetUnavailableError(resolution.reason or "unknown", node_install_id)
+    connection = registry.get(node_install_id)
+    if connection is None or connection.websocket is None:
+        raise TargetUnavailableError("unreachable", node_install_id)
+    if int(deadline_ms) < _now_ms():
+        raise ValueError("The tool request deadline has already passed.")
+    request_id = uuid.uuid4().hex
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+    connection.pending[request_id] = future
+    try:
+        await connection.websocket.send_json(
+            tool_request_envelope(
+                request_id = request_id,
+                chat_id = chat_id,
+                tool = tool,
+                args = args,
+                deadline_ms = deadline_ms,
+                working_folder = working_folder,
+            )
+        )
+        return await asyncio.wait_for(future, timeout = TOOL_ACK_TIMEOUT_S)
+    finally:
+        connection.pending.pop(request_id, None)
+        connection.acked_request_ids.discard(request_id)
+
+
+@router.post("/nodes/{install_id}/tool-request")
+async def send_tool_request(
+    install_id: str,
+    payload: ToolRequestPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Dispatch one tool request to a connected node and return its answer.
+
+    Owner-only. This is the seam the terminal slice will call from the chat
+    generation path; it is an endpoint now so the channel is testable
+    end to end. In this slice the node always rejects: nothing runs yet.
+    """
+    from core.executor.targets import TargetUnavailableError
+
+    if not _is_install_id(install_id):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    try:
+        outcome = await dispatch_tool_request(
+            install_id,
+            chat_id = payload.chat_id,
+            tool = payload.tool,
+            args = payload.args,
+            deadline_ms = payload.deadline_ms,
+            working_folder = payload.working_folder,
+        )
+    except TargetUnavailableError as exc:
+        if exc.reason == "unknown":
+            raise HTTPException(
+                status_code = 404, detail = "Executor node not found."
+            ) from exc
+        raise HTTPException(
+            status_code = 409, detail = f"Executor target is {exc.reason}."
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    except ConnectionError as exc:
+        raise HTTPException(
+            status_code = 409, detail = "The node channel closed."
+        ) from exc
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise HTTPException(
+            status_code = 504, detail = "The node did not answer the tool request."
+        ) from exc
+    return outcome
+
+
+@router.post("/channel/start")
+async def start_channel(
+    payload: ChannelStartPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Start this node's channel to one paired hub, once.
+
+    The node dials outbound; nothing here opens an inbound port. When no hub
+    is named, the earliest unrevoked paired hub is used. Starting twice
+    reports the channel as already running.
+    """
+    from core.executor.node_channel import _channel_tasks
+
+    if not get_executor_enabled():
+        raise HTTPException(
+            status_code = 400, detail = "The executor switch is off."
+        )
+    hubs = [
+        h for h in grants_db.list_paired_hubs() if h.get("revoked_at") is None
+    ]
+    hub = None
+    if payload.hub_install_id is not None:
+        hub = next(
+            (h for h in hubs if h["hub_install_id"] == payload.hub_install_id),
+            None,
+        )
+        if hub is None:
+            raise HTTPException(
+                status_code = 404, detail = "No live grant for that hub."
+            )
+    elif hubs:
+        hub = hubs[0]
+    if hub is None:
+        raise HTTPException(
+            status_code = 409, detail = "This node is not paired with any hub."
+        )
+    started = start_node_channel(hub["hub_install_id"], hub["base_url"])
+    return {
+        "running": True,
+        "already_running": not started,
+        "hub_install_id": hub["hub_install_id"],
+        "outgoing_channels": sorted(_channel_tasks),
+    }
+
+
+@router.get("/channel/status")
+def channel_status(
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Live executor channels: incoming node connections on this hub, and this
+    install's outgoing node channels."""
+    from core.executor.node_channel import _channel_tasks
+
+    now = _now_ms()
+    return {
+        "incoming": [
+            {
+                "node_install_id": conn.node_install_id,
+                "display_name": conn.display_name,
+                "capabilities": conn.capabilities,
+                "version": conn.version,
+                "connected_at_ms": conn.connected_at_ms,
+                "last_heartbeat_ms": conn.last_heartbeat_ms,
+                "live": conn.is_live(now),
+            }
+            for conn in (registry.get(node_id) for node_id in registry.connected_ids())
+            if conn is not None
+        ],
+        "outgoing": sorted(_channel_tasks),
+    }
+
+
+@router.websocket("/channel")
+async def executor_channel(websocket: WebSocket):
+    """One node's authenticated channel to this hub.
+
+    Unauthenticated at the HTTP level: the signed hello in the first frame
+    is the credential, verified against the key pinned at pairing. The hub
+    refuses an unknown node, a revoked grant, a disabled switch, a wrong
+    protocol version, a stale timestamp, a bad signature, or a replayed
+    nonce — each with an ``error`` frame and a 1008 close. After the hello,
+    heartbeats refresh last-seen, capability re-advertisements update the
+    registry, and tool answers resolve pending dispatches. A revoked grant
+    closes the channel on the next frame.
+    """
+    import asyncio
+    import json
+
+    await websocket.accept()
+    now = _now_ms()
+    try:
+        raw = await asyncio.wait_for(websocket.receive_text(), timeout = 10.0)
+    except (asyncio.TimeoutError, TimeoutError):
+        await websocket.close(code = 1008, reason = "hello timeout")
+        return
+    except WebSocketDisconnect:
+        return
+    try:
+        hello = json.loads(raw)
+    except ValueError:
+        await websocket.send_json(
+            {"type": "error", "detail": "The first frame must be valid JSON."}
+        )
+        await websocket.close(code = 1008, reason = "bad hello")
+        return
+    node, refusal = check_hello(hello, now)
+    if refusal is not None or node is None:
+        await websocket.send_json({"type": "error", "detail": refusal.detail})
+        await websocket.close(code = 1008, reason = refusal.reason)
+        return
+    try:
+        hub_identity = node_identity()
+    except RuntimeError:
+        await websocket.send_json(
+            {"type": "error", "detail": "The hub identity is unavailable."}
+        )
+        await websocket.close(code = 1008, reason = "hub identity unavailable")
+        return
+    connection = ChannelConnection(
+        node_install_id = node["node_install_id"],
+        display_name = node.get("display_name"),
+        capabilities = hello.get("capabilities"),
+        version = str(hello.get("version")),
+        connected_at_ms = now,
+        last_heartbeat_ms = now,
+        websocket = websocket,
+    )
+    registry.register(connection)
+    grants_db.touch_node_last_seen(node["node_install_id"], now)
+    await websocket.send_json(
+        {
+            "type": "hello_ack",
+            "version": str(EXECUTOR_PROTOCOL_VERSION),
+            "hub_install_id": hub_identity.install_id,
+        }
+    )
+    try:
+        while True:
+            try:
+                raw = await asyncio.wait_for(
+                    websocket.receive_text(), timeout = HEARTBEAT_TIMEOUT_S
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                await websocket.close(code = 1008, reason = "heartbeat timeout")
+                return
+            try:
+                frame = json.loads(raw)
+            except ValueError:
+                await websocket.send_json(
+                    {"type": "error", "detail": "Frame is not valid JSON."}
+                )
+                continue
+            frame_type, error = validate_frame(frame)
+            if error is not None:
+                await websocket.send_json({"type": "error", "detail": error})
+                continue
+            # A revoked grant closes the channel on the next frame; a revoked
+            # node must not keep a live channel to a hub that cut it off.
+            live = next(
+                (
+                    n
+                    for n in grants_db.list_paired_nodes()
+                    if n["node_install_id"] == node["node_install_id"]
+                ),
+                None,
+            )
+            if live is None or live.get("revoked_at") is not None:
+                await websocket.send_json(
+                    {"type": "error", "detail": "This node's grant is revoked."}
+                )
+                await websocket.close(code = 1008, reason = "revoked")
+                return
+            if frame_type == "heartbeat":
+                heartbeat_now = _now_ms()
+                connection.last_heartbeat_ms = heartbeat_now
+                grants_db.touch_node_last_seen(node["node_install_id"], heartbeat_now)
+                await websocket.send_json({"type": "heartbeat_ack"})
+            elif frame_type == "capabilities":
+                connection.capabilities = frame.get("capabilities")
+                connection.version = str(frame.get("version") or connection.version)
+                grants_db.update_paired_node_status(
+                    node["node_install_id"],
+                    capabilities = frame.get("capabilities"),
+                    version = connection.version,
+                    executor_enabled = True,
+                    now_ms = _now_ms(),
+                )
+                await websocket.send_json({"type": "heartbeat_ack"})
+            elif frame_type == "tool_ack":
+                # Receipt only: the dispatch waits for the terminal answer
+                # (tool_reject in this slice, tool_result once execution lands).
+                request_id = frame.get("request_id")
+                if isinstance(request_id, str):
+                    connection.acked_request_ids.add(request_id)
+            elif frame_type == "tool_reject":
+                request_id = frame.get("request_id")
+                future = (
+                    connection.pending.get(request_id)
+                    if isinstance(request_id, str)
+                    else None
+                )
+                if future is not None and not future.done():
+                    future.set_result(
+                        {
+                            "status": "rejected",
+                            "request_id": request_id,
+                            "reason": frame.get("reason"),
+                            "acknowledged": isinstance(request_id, str)
+                            and request_id in connection.acked_request_ids,
+                        }
+                    )
+            elif frame_type == "error":
+                continue
+    except WebSocketDisconnect:
+        return
+    finally:
+        registry.unregister(node["node_install_id"], websocket)
 
 
 @router.post("/grants")
