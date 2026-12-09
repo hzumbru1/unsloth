@@ -42,6 +42,68 @@ from core.executor.targets import TargetUnavailableError, resolve_executor_targe
 TOOL_RESULT_GRACE_S = 10.0
 
 
+class TierDeniedError(Exception):
+    """The node's tier refuses this tool call; ``detail`` names the tier and why."""
+
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
+class NodeBusyError(Exception):
+    """The node is already running its ceiling of concurrent runs."""
+
+    def __init__(self, node_install_id: str, limit: int, active: int):
+        super().__init__(
+            f"Executor target {node_install_id} is already running "
+            f"{active} commands (limit {limit})."
+        )
+        self.node_install_id = node_install_id
+        self.limit = limit
+        self.active = active
+
+
+def check_hub_tier(
+    resolution,
+    *,
+    args: dict | None = None,
+    working_folder: str | None = None,
+    approved: bool = False,
+) -> None:
+    """Enforce the node's tier on the hub, before dispatching a terminal call.
+
+    Raises :class:`TierDeniedError` with a detail naming the tier and the
+    refused command class. The node re-enforces the same rule on receipt
+    with real path resolution; the hub's outside-read check here is lexical
+    only, so the node is authoritative.
+    """
+    from core.executor.remote_run import remote_terminal_is_destructive
+    from core.executor.tiers import (
+        check_tier,
+        classify_command_classes,
+        lexical_outside_read,
+    )
+
+    command = str((args or {}).get("command") or "")
+    classes = classify_command_classes(command)
+    destructive = remote_terminal_is_destructive({"command": command})
+    outside_read = (
+        lexical_outside_read(command, working_folder)
+        if resolution.tier == "restricted"
+        else None
+    )
+    allowed, reason, detail = check_tier(
+        resolution.tier,
+        classes = classes,
+        destructive = destructive,
+        approved = approved,
+        outside_read = outside_read,
+    )
+    if not allowed:
+        raise TierDeniedError(reason, detail)
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -116,12 +178,28 @@ async def dispatch_tool_request(
         raise TargetUnavailableError("unreachable", node_install_id)
     if int(deadline_ms) < _now_ms():
         raise ValueError("The tool request deadline has already passed.")
+    if tool == "terminal":
+        # The hub refuses first, so a tier-denied call never crosses the
+        # channel; the node re-enforces the same rule on receipt.
+        check_hub_tier(
+            resolution,
+            args = args,
+            working_folder = working_folder,
+            approved = approved,
+        )
+    if connection.active_runs >= resolution.max_concurrent_runs:
+        raise NodeBusyError(
+            node_install_id,
+            resolution.max_concurrent_runs,
+            connection.active_runs,
+        )
     request_id = uuid.uuid4().hex
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     connection.pending[request_id] = future
     if on_progress is not None:
         connection.progress[request_id] = on_progress
+    connection.active_runs += 1
     try:
         await connection.websocket.send_json(
             tool_request_envelope(
@@ -139,6 +217,7 @@ async def dispatch_tool_request(
         ) + TOOL_RESULT_GRACE_S
         return await asyncio.wait_for(future, timeout = timeout_s)
     finally:
+        connection.active_runs = max(0, connection.active_runs - 1)
         connection.pending.pop(request_id, None)
         connection.progress.pop(request_id, None)
         connection.acked_request_ids.discard(request_id)
@@ -184,6 +263,26 @@ def execute_remote_terminal_sync(
     display_name = _node_display_name(node_install_id)
     if not command or not command.strip():
         return "No command provided."
+    # Fail fast, before touching the channel: the tier refusal names the
+    # tier and the refused class, and a busy node reports its ceiling.
+    try:
+        _resolution = resolve_executor_target(node_install_id, _now_ms())
+        check_hub_tier(
+            _resolution,
+            args = {"command": command},
+            working_folder = working_folder,
+            approved = approved,
+        )
+    except TierDeniedError as exc:
+        return (
+            f"Error: {display_name} refused the terminal call (tier_denied). "
+            f"{exc.detail}"
+        )
+    except TargetUnavailableError as exc:
+        return (
+            f"Error: {display_name} is unavailable ({exc.reason}). "
+            "This chat will not run anywhere else."
+        )
     if remote_terminal_is_destructive({"command": command}) and not approved:
         return (
             f"Error: {display_name} refused the terminal call "
@@ -238,6 +337,12 @@ def execute_remote_terminal_sync(
                 f"Error: {display_name} is unavailable ({exc.reason}). "
                 "This chat will not run anywhere else."
             )
+        except NodeBusyError as exc:
+            return (
+                f"Error: {display_name} is already running {exc.active} "
+                f"command(s) (limit {exc.limit}). Wait for one to finish, "
+                "then try again. This chat will not run anywhere else."
+            )
         except ValueError as exc:
             return f"Error: {exc}"
         except ConnectionError:
@@ -284,7 +389,10 @@ def _node_display_name(node_install_id: str) -> str:
 # Backwards-compatible name: the route used to own the dispatch.
 __all__ = [
     "TOOL_RESULT_GRACE_S",
+    "NodeBusyError",
+    "TierDeniedError",
     "cancel_tool_request",
+    "check_hub_tier",
     "dispatch_tool_request",
     "execute_remote_terminal_sync",
     "format_remote_tool_result",

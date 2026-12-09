@@ -41,6 +41,15 @@ from core.executor.node_channel import (
     start_node_channel,
     stop_node_channel,
 )
+from core.executor.tiers import (
+    TIERS,
+    get_node_max_concurrent_runs,
+    get_node_tier,
+    set_node_max_concurrent_runs,
+    set_node_tier,
+    validate_max_concurrent_runs,
+    validate_tier,
+)
 from core.executor.hub_verify import (
     HubIdentity,
     InvalidHubUrl,
@@ -142,6 +151,32 @@ class ToolRequestPayload(BaseModel):
 
 class ChannelStartPayload(BaseModel):
     hub_install_id: str | None = None
+
+
+class TierPayload(BaseModel):
+    tier: str
+
+
+class TierResponse(BaseModel):
+    hub_install_id: str
+    tier: str
+
+
+class NodeLimitsPayload(BaseModel):
+    max_concurrent_runs: int
+
+
+class NodeLimitsResponse(BaseModel):
+    node_install_id: str
+    max_concurrent_runs: int
+
+
+class LocalLimitsPayload(BaseModel):
+    max_concurrent_runs: int
+
+
+class LocalLimitsResponse(BaseModel):
+    max_concurrent_runs: int
 
 
 class RevokedResponse(BaseModel):
@@ -276,30 +311,37 @@ def _push_node_status(identity: NodeIdentity) -> tuple[int, int]:
 
     Best effort by design: a hub that is down must not block the local switch
     that triggered the push, and the next check-in refreshes it. Returns
-    (pushed, failed) counts for the refresh endpoint to report.
+    (pushed, failed) counts for the refresh endpoint to report. Each hub
+    gets its own tier in the capabilities, so the hub records the ceiling
+    this node enforces for that grant.
     """
-    payload = {
-        "capabilities": node_capabilities(),
-        "version": str(EXECUTOR_PROTOCOL_VERSION),
-        "executor_enabled": get_executor_enabled(),
-        "timestamp_ms": _now_ms(),
-    }
-    signed = status_payload_bytes(
-        identity.install_id,
-        payload["timestamp_ms"],
-        payload["capabilities"],
-        payload["version"],
-        payload["executor_enabled"],
-    )
-    body = {
-        **payload,
-        "signature": base64.b64encode(identity.sign(signed)).decode("ascii"),
-    }
+    base_capabilities = node_capabilities()
     pushed = 0
     failed = 0
     for hub in grants_db.list_paired_hubs():
         if hub.get("revoked_at") is not None:
             continue
+        capabilities = {
+            **base_capabilities,
+            "tier": get_node_tier(hub["hub_install_id"]),
+        }
+        payload = {
+            "capabilities": capabilities,
+            "version": str(EXECUTOR_PROTOCOL_VERSION),
+            "executor_enabled": get_executor_enabled(),
+            "timestamp_ms": _now_ms(),
+        }
+        signed = status_payload_bytes(
+            identity.install_id,
+            payload["timestamp_ms"],
+            payload["capabilities"],
+            payload["version"],
+            payload["executor_enabled"],
+        )
+        body = {
+            **payload,
+            "signature": base64.b64encode(identity.sign(signed)).decode("ascii"),
+        }
         try:
             response = httpx.post(
                 f"{normalize_base_url(hub['base_url'])}/api/executor/nodes/{identity.install_id}/status",
@@ -315,6 +357,14 @@ def _push_node_status(identity: NodeIdentity) -> tuple[int, int]:
         except (httpx.HTTPError, ValueError):
             failed += 1
     return pushed, failed
+
+
+def _advertised_tier(capabilities: dict | None) -> str | None:
+    """The tier a node advertised in its capabilities, when it sent a valid one."""
+    if not isinstance(capabilities, dict):
+        return None
+    tier = capabilities.get("tier")
+    return tier if isinstance(tier, str) and tier in TIERS else None
 
 
 @router.get("/enabled", response_model = EnabledResponse)
@@ -444,6 +494,11 @@ def pair(payload: PairPayload):
         )
     except grants_db.KeyConflictError as exc:
         raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    # The tier arrives in the advertised capabilities; the hub records what
+    # the node sent and never invents one, so it cannot raise the ceiling.
+    advertised = _advertised_tier(payload.capabilities)
+    if advertised is not None:
+        grants_db.set_paired_node_tier(payload.install_id, advertised)
     return {
         "hubInstallId": hub.install_id,
         "hubPublicKey": hub.public_key_b64,
@@ -455,9 +510,36 @@ def list_nodes(
     _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
 ):
-    """Nodes paired with this hub, including revoked ones for the settings view."""
+    """Nodes paired with this hub, including revoked ones for the settings view.
+
+    Each row carries the node's advertised tier and the hub's per-node run
+    ceiling, so the panel can show both without another call."""
 
     return grants_db.list_paired_nodes()
+
+
+@router.put("/nodes/{install_id}/limits", response_model = NodeLimitsResponse)
+def update_node_limits(
+    install_id: str,
+    payload: NodeLimitsPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Set the hub's ceiling on simultaneous runs dispatched to one node.
+
+    Owner-only, 1–8. This bounds dispatch from this hub; it does not touch
+    the node's own ceiling, and it applies to the next dispatch, never to a
+    run already going.
+    """
+    if not _is_install_id(install_id):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    try:
+        limit = validate_max_concurrent_runs(payload.max_concurrent_runs)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    if not grants_db.set_paired_node_limit(install_id, limit):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    return {"node_install_id": install_id, "max_concurrent_runs": limit}
 
 
 @router.delete("/nodes/{install_id}", response_model = RevokedResponse)
@@ -511,6 +593,9 @@ def update_node_status(install_id: str, payload: NodeStatusPayload):
         now_ms = now,
     ):
         raise HTTPException(status_code = 409, detail = "Executor node grant is revoked.")
+    advertised = _advertised_tier(payload.capabilities)
+    if advertised is not None:
+        grants_db.set_paired_node_tier(install_id, advertised)
     updated = next(
         n for n in grants_db.list_paired_nodes() if n["node_install_id"] == install_id
     )
@@ -552,6 +637,7 @@ async def send_tool_request(
     back as a ``tool_reject`` with its reason, never as a local run.
     """
     from core.executor.targets import TargetUnavailableError
+    from core.executor.dispatch import NodeBusyError, TierDeniedError
 
     if not _is_install_id(install_id):
         raise HTTPException(status_code = 404, detail = "Executor node not found.")
@@ -572,6 +658,18 @@ async def send_tool_request(
             ) from exc
         raise HTTPException(
             status_code = 409, detail = f"Executor target is {exc.reason}."
+        ) from exc
+    except NodeBusyError as exc:
+        raise HTTPException(
+            status_code = 409,
+            detail = (
+                f"Executor node is already running {exc.active} command(s) "
+                f"(limit {exc.limit})."
+            ),
+        ) from exc
+    except TierDeniedError as exc:
+        raise HTTPException(
+            status_code = 409, detail = exc.detail
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code = 400, detail = str(exc)) from exc
@@ -722,6 +820,11 @@ async def executor_channel(websocket: WebSocket):
     )
     registry.register(connection)
     grants_db.touch_node_last_seen(node["node_install_id"], now)
+    # The hello carries the tier this node enforces for the grant; record
+    # what the node sent, so the hub's dispatch check uses the live ceiling.
+    advertised = _advertised_tier(hello.get("capabilities"))
+    if advertised is not None:
+        grants_db.set_paired_node_tier(node["node_install_id"], advertised)
     await websocket.send_json(
         {
             "type": "hello_ack",
@@ -909,9 +1012,77 @@ def list_grants(
     _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
 ):
-    """Hubs this node is paired with, including revoked ones."""
+    """Hubs this node is paired with, including revoked ones.
 
-    return grants_db.list_paired_hubs()
+    Each row carries the tier this node enforces for that hub's grant, so
+    the panel can show and change it without another call."""
+
+    return [
+        {**hub, "tier": get_node_tier(hub["hub_install_id"])}
+        for hub in grants_db.list_paired_hubs()
+    ]
+
+
+@router.put("/grants/{hub_install_id}/tier", response_model = TierResponse)
+def update_grant_tier(
+    hub_install_id: str,
+    payload: TierPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Set the permission tier this node enforces for one hub's grant.
+
+    Owner-only. The tier is this node's ceiling for that hub: the hub
+    cannot raise it, and a change applies to the next request, never to a
+    running one. The next check-in advertises it to the hub.
+    """
+    if not _is_install_id(hub_install_id):
+        raise HTTPException(status_code = 404, detail = "Executor hub not found.")
+    try:
+        tier = validate_tier(payload.tier)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    hubs = grants_db.list_paired_hubs()
+    hub = next(
+        (h for h in hubs if h["hub_install_id"] == hub_install_id), None
+    )
+    if hub is None or hub.get("revoked_at") is not None:
+        raise HTTPException(status_code = 404, detail = "Executor hub not found.")
+    set_node_tier(hub_install_id, tier)
+    try:
+        identity = node_identity()
+        _push_node_status(identity)
+    except RuntimeError:
+        pass
+    return {"hub_install_id": hub_install_id, "tier": tier}
+
+
+@router.get("/limits", response_model = LocalLimitsResponse)
+def read_local_limits(
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """This node's own ceiling on simultaneous terminal runs."""
+
+    return {"max_concurrent_runs": get_node_max_concurrent_runs()}
+
+
+@router.put("/limits", response_model = LocalLimitsResponse)
+def update_local_limits(
+    payload: LocalLimitsPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Set this node's own ceiling on simultaneous terminal runs, 1–8.
+
+    Owner-only. Applies to the next request, never to a running one.
+    """
+    try:
+        limit = validate_max_concurrent_runs(payload.max_concurrent_runs)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    set_node_max_concurrent_runs(limit)
+    return {"max_concurrent_runs": limit}
 
 
 @router.delete("/grants/{hub_install_id}", response_model = RevokedResponse)

@@ -79,6 +79,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         ("version", "TEXT"),
         ("last_seen", "INTEGER"),
         ("executor_enabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("tier", "TEXT"),
+        ("max_concurrent_runs", "INTEGER NOT NULL DEFAULT 2"),
     ):
         if column not in node_columns:
             conn.execute(f"ALTER TABLE paired_nodes ADD COLUMN {column} {spec}")
@@ -187,6 +189,12 @@ def _capabilities_json(capabilities: dict | None) -> str | None:
 
 
 def _node_from_row(row: sqlite3.Row) -> dict:
+    from core.executor.tiers import (
+        DEFAULT_MAX_CONCURRENT_RUNS,
+        MAX_CONCURRENT_RUNS_LIMIT,
+        normalize_tier,
+    )
+
     node = dict(row)
     raw = node.pop("capabilities_json", None)
     try:
@@ -194,6 +202,17 @@ def _node_from_row(row: sqlite3.Row) -> dict:
     except (TypeError, ValueError):
         node["capabilities"] = None
     node["executor_enabled"] = bool(node.get("executor_enabled"))
+    # The tier mirrors what the node advertised; an old row or a value the
+    # node never sent means the default tier. The limit is clamped the same
+    # way so a hand-edited row cannot lift the ceiling past the cap.
+    node["tier"] = normalize_tier(node.get("tier"))
+    try:
+        limit = int(node.get("max_concurrent_runs"))
+    except (TypeError, ValueError):
+        limit = DEFAULT_MAX_CONCURRENT_RUNS
+    node["max_concurrent_runs"] = min(
+        max(limit, 1), MAX_CONCURRENT_RUNS_LIMIT
+    ) if limit else DEFAULT_MAX_CONCURRENT_RUNS
     return node
 
 
@@ -351,10 +370,55 @@ def list_paired_nodes() -> list[dict]:
     try:
         rows = conn.execute(
             "SELECT node_install_id, public_key, display_name, paired_at, revoked_at, "
-            "capabilities_json, version, last_seen, executor_enabled "
+            "capabilities_json, version, last_seen, executor_enabled, tier, "
+            "max_concurrent_runs "
             "FROM paired_nodes ORDER BY paired_at, node_install_id"
         ).fetchall()
         return [_node_from_row(row) for row in rows]
+    finally:
+        conn.close()
+
+
+def set_paired_node_tier(node_install_id: str, tier: str) -> bool:
+    """Record the tier a node advertised for its grant; ``False`` when unknown
+    or revoked. The hub never invents a tier — it only stores what the node
+    sent, so the hub cannot raise the node's ceiling."""
+    from core.executor.tiers import validate_tier
+
+    tier = validate_tier(tier)
+    conn = _connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE paired_nodes SET tier = ? "
+            "WHERE node_install_id = ? AND revoked_at IS NULL",
+            (tier, node_install_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def set_paired_node_limit(
+    node_install_id: str, max_concurrent_runs: int
+) -> bool:
+    """Store the hub's per-node run ceiling; ``False`` when unknown or revoked.
+
+    This is the hub-side knob: it bounds how many runs the hub will dispatch
+    to this node at once. It does not touch the node's own ceiling.
+    """
+    from core.executor.tiers import validate_max_concurrent_runs
+
+    max_concurrent_runs = validate_max_concurrent_runs(max_concurrent_runs)
+    conn = _connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE paired_nodes SET max_concurrent_runs = ? "
+            "WHERE node_install_id = ? AND revoked_at IS NULL",
+            (int(max_concurrent_runs), node_install_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
     finally:
         conn.close()
 

@@ -20,6 +20,8 @@ EXECUTOR_PROTOCOL_VERSION = 1
 
 def node_capabilities() -> dict:
     """This machine's executor capabilities, as advertised to a paired hub."""
+    from core.executor.tiers import get_node_tier
+
     if os.name == "nt":
         shell = "powershell"
     else:
@@ -29,4 +31,7 @@ def node_capabilities() -> dict:
         "shell": shell,
         # The terminal tool runs on a node; see core/executor/terminal.py.
         "tools": ["terminal"],
+        # The tier this node offers by default; a per-hub tier replaces it
+        # in the hello and status the node sends to that hub.
+        "tier": get_node_tier(),
     }

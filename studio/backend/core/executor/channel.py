@@ -301,6 +301,10 @@ class ChannelConnection:
     # The event loop the channel was registered on; the synchronous dispatch
     # wrapper drives its coroutine on this loop from a tool worker thread.
     loop: object = field(default = None, repr = False)
+    # Runs currently dispatched to this node and awaiting a terminal answer.
+    # The hub's per-node ceiling (``max_concurrent_runs`` on the grant row)
+    # is enforced against this count at dispatch time.
+    active_runs: int = 0
 
     def is_live(self, now_ms: int) -> bool:
         return heartbeat_is_live(self.last_heartbeat_ms, now_ms)

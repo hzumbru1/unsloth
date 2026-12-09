@@ -46,6 +46,11 @@ class TargetResolution:
     executor_enabled: bool
     capabilities: dict | None
     version: str | None
+    # The node's advertised permission tier (its ceiling) and the hub's
+    # per-node run ceiling; both travel with the resolution so dispatch and
+    # the panel share one source instead of re-reading the grant store.
+    tier: str = "approve"
+    max_concurrent_runs: int = 2
 
     def as_dict(self) -> dict:
         return {
@@ -57,6 +62,8 @@ class TargetResolution:
             "executor_enabled": self.executor_enabled,
             "capabilities": self.capabilities,
             "version": self.version,
+            "tier": self.tier,
+            "max_concurrent_runs": self.max_concurrent_runs,
         }
 
 
@@ -96,6 +103,11 @@ def resolve_executor_target(node_install_id: str, now_ms: int) -> TargetResoluti
         reason = "unreachable"
     else:
         reason = None
+    from core.executor.tiers import (
+        DEFAULT_MAX_CONCURRENT_RUNS,
+        normalize_tier,
+    )
+
     return TargetResolution(
         node_install_id = node_install_id,
         display_name = node.get("display_name"),
@@ -105,6 +117,9 @@ def resolve_executor_target(node_install_id: str, now_ms: int) -> TargetResoluti
         executor_enabled = bool(node.get("executor_enabled")),
         capabilities = node.get("capabilities"),
         version = node.get("version"),
+        tier = normalize_tier(node.get("tier")),
+        max_concurrent_runs = node.get("max_concurrent_runs")
+        or DEFAULT_MAX_CONCURRENT_RUNS,
     )
 
 

@@ -8,18 +8,36 @@ before anything executes:
 
 - the request's working folder is resolved (symlinks included) and must sit
   inside one of this node's allowed roots;
+- the node's permission tier is checked by the caller (hub and node both);
+- the command passes the node jail (:func:`check_command_confined`): writes,
+  redirections, ``cd`` targets and path-valued environment assignments that
+  point outside the working folder are refused, and the child runs with a
+  scrubbed environment (dangerous variables stripped, ``HOME`` and the temp
+  directories pointed inside the working folder);
 - commands Studio's own blocklist refuses are refused, never run;
 - commands Studio's own high-risk classifier flags as destructive run only
   with an explicit approval bound to that request id.
 
 Execution itself reuses Studio's local shell selection (``_get_shell_cmd``)
 and runs the command as the same OS user, streaming stdout/stderr back in
-bounded chunks. It does NOT run inside the OS sandbox jail: that jail is
-built around a local session's project folder and confinement, neither of
-which exists on a node. The folder check, the blocked-command refusal and
-the destructive-approval gate are this slice's enforcement; the sandbox
-and the permission tiers are the next slice's work. That gap is stated,
-not hidden.
+bounded chunks.
+
+What the jail is and is not: it is a static scan of the command text plus a
+scrubbed child environment, not a kernel sandbox. It catches the escapes
+the runtime can see before execution — absolute and ``..`` paths in write
+positions, shell redirections, ``cd`` out of the folder, symlinks in a
+write target's path, and environment tricks such as ``LD_PRELOAD`` or a
+``HOME`` pointing elsewhere. It does not confine what the shell computes at
+runtime: a command that builds a path dynamically (``python -c`` opening a
+path assembled from pieces, ``$(...)`` expansions, ``$HOME`` before the
+scrubbed environment applies) can still reach outside the folder, and reads
+of system paths (``/usr/bin``, shared libraries) are allowed because the
+shell needs them to run at all. The restricted tier refuses reads outside
+the folder at the policy layer; the jail does not try to. A kernel-level
+confinement (the local ``os_sandbox`` bwrap/sandbox-exec launch) is not
+wired in here: its grant model refuses the home folder, which is the node's
+default working folder, and it is built around a local session's project
+folder, not a node's. That gap is stated, not hidden.
 """
 
 from __future__ import annotations
@@ -27,6 +45,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -55,6 +75,63 @@ class BlockedCommandError(ValueError):
             f"Blocked command(s) for safety: {', '.join(sorted(blocked))}"
         )
         self.blocked = set(blocked)
+
+
+class JailEscapeError(ValueError):
+    """The command tries to leave the working folder; it never runs."""
+
+
+# Writes to these pseudo-devices are harmless and routine (`> /dev/null`).
+_DEVICE_PATHS = frozenset(
+    {
+        "/dev/null",
+        "/dev/zero",
+        "/dev/full",
+        "/dev/stdin",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/tty",
+        "/dev/urandom",
+        "/dev/random",
+    }
+)
+
+# Environment variables that hand the child a way out of the folder or a
+# different interpreter/library: refused as assignments in the command and
+# stripped from the inherited environment.
+_DANGEROUS_ENV_VARS = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PERL5LIB",
+        "PERL5OPT",
+        "RUBYLIB",
+        "RUBYOPT",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "IFS",
+    }
+)
+
+# Write verbs whose path arguments are destinations: every one must stay in
+# the folder. `cp`/`mv`/`ln` are handled separately — only their last path
+# argument is the destination; their sources are reads.
+_JAIL_WRITE_VERBS = frozenset(
+    {"touch", "mkdir", "rmdir", "chmod", "chown", "install", "tee"}
+)
+_JAIL_COPY_VERBS = frozenset({"cp", "mv", "ln"})
+
+_ENV_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+_REDIRECTION_RE = re.compile(r"^\d+>$")
 
 
 @dataclass(frozen = True)
@@ -231,6 +308,183 @@ def classify_terminal_command(command: str) -> tuple[str, str]:
     return "ok", ""
 
 
+def _resolve_within(candidate: str, folder: Path) -> Path | None:
+    """*candidate* resolved (symlinks included) when it stays inside *folder*.
+
+    Returns ``None`` when it escapes, cannot be resolved, or loops through
+    a symlink. A path that does not exist yet resolves through its parent,
+    so a symlink in the parent directory cannot smuggle a new file out.
+    """
+    path = Path(candidate).expanduser()
+    if not path.is_absolute():
+        path = folder / path
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return None
+    return resolved if _is_within(resolved, folder) else None
+
+
+def _looks_like_path(token: str) -> bool:
+    return (
+        "/" in token
+        or token.startswith("~")
+        or token in ("..", ".")
+        or ".." in Path(token).parts
+    )
+
+
+def check_command_confined(command: str, working_folder: Path | str) -> None:
+    """Refuse a command that escapes *working_folder* before it runs.
+
+    Raises :class:`JailEscapeError` when the command, as statically
+    readable, writes or redirects outside the folder, changes directory
+    out of it, assigns a dangerous environment variable, or gives a
+    path-valued environment variable a value outside the folder. An
+    unparseable command is refused rather than run. Reads of absolute
+    paths are allowed here — the shell needs system paths, and the
+    restricted tier refuses outside reads at the policy layer instead.
+    """
+    from core.executor.tiers import _command_words
+
+    folder = Path(working_folder)
+    try:
+        lexer = shlex.shlex(command, posix = True, punctuation_chars = ";|&<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError as exc:
+        raise JailEscapeError(
+            "The command could not be parsed, so it is refused rather than run."
+        ) from exc
+    separators = frozenset({";", "&&", "||", "|", "&", "(", ")"})
+    for index, token in enumerate(tokens):
+        if token in (">", ">>", ">|", "&>") or _REDIRECTION_RE.match(token):
+            if index + 1 >= len(tokens):
+                raise JailEscapeError("A redirection in the command has no target.")
+            target = tokens[index + 1]
+            if target in _DEVICE_PATHS:
+                continue
+            if _resolve_within(target, folder) is None:
+                raise JailEscapeError(
+                    f"The command redirects output to {target}, outside the working folder."
+                )
+            continue
+        match = _ENV_ASSIGNMENT_RE.match(token)
+        if match:
+            name, value = match.group(1), match.group(2)
+            if name in _DANGEROUS_ENV_VARS:
+                raise JailEscapeError(
+                    f"The command sets {name}, which can redirect the shell "
+                    "outside the working folder."
+                )
+            if _looks_like_path(value) and _resolve_within(value, folder) is None:
+                raise JailEscapeError(
+                    f"The command sets {name} to {value}, outside the working folder."
+                )
+            continue
+    for index, word in _command_words(tokens):
+        base = word.rsplit("/", 1)[-1]
+        rest = []
+        for token in tokens[index + 1 :]:
+            if token in separators:
+                break
+            rest.append(token)
+        if base == "cd":
+            targets = [t for t in rest if not t.startswith("-")]
+            if targets and _resolve_within(targets[0], folder) is None:
+                raise JailEscapeError(
+                    f"The command changes directory to {targets[0]}, outside the working folder."
+                )
+            continue
+        if base == "dd":
+            for token in rest:
+                if token.startswith("of="):
+                    target = token[3:]
+                    if target not in _DEVICE_PATHS and _resolve_within(target, folder) is None:
+                        raise JailEscapeError(
+                            f"The command writes to {target}, outside the working folder."
+                        )
+            continue
+        if base in _JAIL_WRITE_VERBS:
+            for token in rest:
+                if token.startswith("-") or not _looks_like_path(token):
+                    continue
+                if token in _DEVICE_PATHS:
+                    continue
+                if _resolve_within(token, folder) is None:
+                    raise JailEscapeError(
+                        f"The command writes to {token}, outside the working folder."
+                    )
+            continue
+        if base in _JAIL_COPY_VERBS:
+            # Every non-option argument is a path (a bare filename is a
+            # path in the working folder); only the last is the destination.
+            paths = [t for t in rest if not t.startswith("-")]
+            if paths and _resolve_within(paths[-1], folder) is None:
+                raise JailEscapeError(
+                    f"The command writes to {paths[-1]}, outside the working folder."
+                )
+
+
+def first_outside_read(command: str, working_folder: Path | str) -> str | None:
+    """First path token *command* reads from outside *working_folder*.
+
+    Real resolution (symlinks included), for the restricted tier's rule
+    that reads stay inside the folder. Returns the offending token, or
+    ``None`` when every path token stays inside. Redirection targets are
+    writes, not reads, and are skipped here — the jail refuses those.
+    """
+    folder = Path(working_folder)
+    try:
+        lexer = shlex.shlex(command, posix = True, punctuation_chars = ";|&<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    for index, token in enumerate(tokens):
+        if index > 0 and tokens[index - 1] in (">", ">>", ">|", "&>"):
+            continue
+        if index > 0 and _REDIRECTION_RE.match(tokens[index - 1]):
+            continue
+        candidates = [token]
+        if "=" in token:
+            candidates.append(token.split("=", 1)[1])
+        for candidate in candidates:
+            if not _looks_like_path(candidate):
+                continue
+            if candidate in _DEVICE_PATHS:
+                continue
+            if _resolve_within(candidate, folder) is None:
+                return token
+    return None
+
+
+def sanitized_node_env(working_folder: Path | str) -> dict[str, str]:
+    """The child environment for a node run: dangerous variables stripped,
+    and ``HOME`` plus the temp directories pointed inside the working
+    folder, so ``$HOME`` and ``$TMPDIR`` cannot be the way out. ``PATH``
+    is kept as-is — the shell needs the system tools, and a binary's
+    location is not a file write.
+    """
+    folder = Path(working_folder)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _DANGEROUS_ENV_VARS
+    }
+    tmp = folder / ".node-tmp"
+    try:
+        tmp.mkdir(parents = True, exist_ok = True)
+        os.chmod(tmp, 0o700)
+    except OSError:
+        pass
+    env["HOME"] = str(folder)
+    env["TMPDIR"] = str(tmp)
+    env["TEMP"] = str(tmp)
+    env["TMP"] = str(tmp)
+    return env
+
+
 def _shell_argv(command: str) -> list[str]:
     """The platform shell invocation, reusing Studio's local selection."""
     from core.inference.tools import _get_shell_cmd
@@ -246,14 +500,24 @@ def run_terminal(
     on_output=None,
     cancel_event: threading.Event | None = None,
     max_chars: int = NODE_TOOL_OUTPUT_MAX_CHARS,
+    enforce_jail: bool = True,
 ) -> TerminalResult:
     """Run *command* in *working_folder* until it finishes or the deadline.
 
     Stdout and stderr are merged, like the local terminal tool, and streamed
     to ``on_output`` in bounded chunks. The process group is killed on
     timeout or on ``cancel_event``. ``working_folder`` must already be
-    resolved; this function does not re-check it.
+    resolved; this function does not re-check it. With ``enforce_jail``
+    (the default) the command is refused before it runs when it escapes
+    the folder, and the child runs with a scrubbed environment; pass
+    ``False`` only for callers that already confined the command.
     """
+    folder = Path(working_folder)
+    if enforce_jail:
+        check_command_confined(command, folder)
+        env = sanitized_node_env(folder)
+    else:
+        env = None
     started = time.monotonic()
     argv = _shell_argv(command)
     popen_kwargs: dict = {
@@ -263,8 +527,10 @@ def run_terminal(
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
-        "cwd": str(working_folder),
+        "cwd": str(folder),
     }
+    if env is not None:
+        popen_kwargs["env"] = env
     if sys.platform == "win32":
         popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     else:

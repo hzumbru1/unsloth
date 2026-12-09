@@ -8,10 +8,12 @@ inbound port. On connect it sends a signed ``hello`` (the first production
 caller of ``NodeIdentity.sign()``), then heartbeats every 30 s and answers
 tool requests. A ``terminal`` tool request runs in Studio's terminal
 runtime on this machine (see ``core/executor/terminal.py``): the working
-folder is resolved against this node's allowed roots, blocked commands are
-refused, and a destructive command runs only with an approval bound to
-that request id. Output streams back as ``tool_progress`` frames and the
-run ends with ``tool_result``.
+folder is resolved against this node's allowed roots, the grant's
+permission tier is enforced (see ``core/executor/tiers.py``), the command
+passes the node jail, and blocked commands are refused, and a destructive
+command runs only with an approval bound to that request id. The node also
+enforces its own ceiling on simultaneous runs. Output streams back as
+``tool_progress`` frames and the run ends with ``tool_result``.
 
 ``websockets`` is imported lazily, the way the realtime-speech path does it,
 so a Studio install without it still starts; only the channel needs it.
@@ -263,7 +265,9 @@ class NodeChannel:
 
         Guards, in order: the tool is one this node runs, the deadline has
         not passed, the working folder resolves inside an allowed root, the
-        command is not blocklisted, and a destructive command carries an
+        command is not blocklisted, the grant's tier allows the command's
+        classes, the command stays inside the working folder's jail, and
+        the node is under its run ceiling; a destructive command carries an
         approval bound to this request id. Any guard failure is a visible
         ``tool_reject`` with a reason; nothing runs. A repeated request id
         is acknowledged but not re-processed.
@@ -316,12 +320,63 @@ class NodeChannel:
         if kind == "blocked":
             await self._reject(websocket, request_id, "blocked_command", detail)
             return
+        # The tier is this grant's ceiling, read fresh per request: a tier
+        # change applies to the next request, never to a running one. The
+        # hub enforces the same rule before dispatching; the node is
+        # authoritative here, with real path resolution.
+        from core.executor.terminal import (
+            JailEscapeError,
+            check_command_confined,
+            first_outside_read,
+        )
+        from core.executor.tiers import (
+            check_tier,
+            classify_command_classes,
+            get_node_max_concurrent_runs,
+            get_node_tier,
+        )
+
+        tier = get_node_tier(self.hub_install_id)
+        classes = classify_command_classes(command)
+        outside_read = (
+            first_outside_read(command, working_folder)
+            if tier == "restricted"
+            else None
+        )
+        allowed, tier_reason, tier_detail = check_tier(
+            tier,
+            classes = classes,
+            destructive = kind == "destructive",
+            approved = frame.get("approved") is True,
+            outside_read = outside_read,
+        )
+        if not allowed:
+            await self._reject(websocket, request_id, tier_reason, tier_detail)
+            return
+        # The destructive gate owns its reason ("destructive_denied") and
+        # runs before the jail, so a destructive command without an
+        # approval is refused as destructive, not as a jail escape.
         if kind == "destructive" and frame.get("approved") is not True:
             await self._reject(
                 websocket,
                 request_id,
                 "destructive_denied",
                 "This command is destructive, so it needs an explicit approval for this request.",
+            )
+            return
+        try:
+            check_command_confined(command, working_folder)
+        except JailEscapeError as exc:
+            await self._reject(websocket, request_id, "jail_escape", str(exc))
+            return
+        node_limit = get_node_max_concurrent_runs()
+        if len(self._running) >= node_limit:
+            await self._reject(
+                websocket,
+                request_id,
+                "node_busy",
+                f"This node is already running {len(self._running)} command(s) "
+                f"(limit {node_limit}).",
             )
             return
         # The cancel event exists before the run task starts: a tool_cancel
@@ -381,7 +436,13 @@ class NodeChannel:
         reconnect, handled by ``run_forever``.
         """
         identity = node_identity()
-        hello = build_hello(identity, node_capabilities())
+        # The hello advertises this grant's tier, so the hub records the
+        # ceiling the node itself enforces; the hub cannot raise it.
+        from core.executor.tiers import get_node_tier
+
+        capabilities = node_capabilities()
+        capabilities["tier"] = get_node_tier(self.hub_install_id)
+        hello = build_hello(identity, capabilities)
         await self._send(websocket, hello)
         try:
             raw = await asyncio.wait_for(websocket.recv(), timeout = HELLO_ACK_TIMEOUT_S)

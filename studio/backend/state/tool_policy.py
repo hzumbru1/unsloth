@@ -157,6 +157,26 @@ def needs_tool_confirmation(
 
         if remote_terminal_is_destructive(arguments):
             return True
+        # A restricted tier asks for each write, so a write under that tier
+        # pauses for the same card; the approval travels bound to the
+        # request id, and the node refuses the write without it.
+        try:
+            from core.executor import grants_db
+            from core.executor.tiers import classify_command_classes
+
+            for node in grants_db.list_paired_nodes():
+                if node.get("node_install_id") != remote_executor:
+                    continue
+                if node.get("tier") != "restricted":
+                    break
+                command = ""
+                if isinstance(arguments, dict):
+                    command = str(arguments.get("command") or "")
+                if "write" in classify_command_classes(command):
+                    return True
+                break
+        except Exception:  # noqa: BLE001 -- a policy lookup failure never blocks the run
+            pass
     if is_high_risk is None or never_needs is None:
         from core.inference import tools
         is_high_risk = is_high_risk or tools.is_high_risk_tool_call
