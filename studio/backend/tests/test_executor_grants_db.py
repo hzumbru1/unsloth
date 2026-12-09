@@ -240,3 +240,66 @@ def test_recording_again_after_revoke_regrants(tmp_executor_home):
     nodes = grants_db.list_paired_nodes()
     assert len(nodes) == 1
     assert nodes[0]["revoked_at"] is None
+
+
+def test_pairing_records_capabilities_version_and_enabled(tmp_executor_home):
+    grants_db.record_paired_node(
+        NODE_ID,
+        PUBLIC_KEY,
+        "desktop",
+        NOW,
+        capabilities = {"os": "linux", "shell": "bash", "tools": []},
+        version = "1",
+        executor_enabled = True,
+    )
+
+    nodes = grants_db.list_paired_nodes()
+    assert len(nodes) == 1
+    assert nodes[0]["capabilities"] == {"os": "linux", "shell": "bash", "tools": []}
+    assert nodes[0]["version"] == "1"
+    assert nodes[0]["executor_enabled"] is True
+    assert nodes[0]["last_seen"] == NOW
+
+
+def test_pairing_without_advertisement_defaults_to_disabled(tmp_executor_home):
+    grants_db.record_paired_node(NODE_ID, PUBLIC_KEY, "desktop", NOW)
+
+    nodes = grants_db.list_paired_nodes()
+    assert nodes[0]["capabilities"] is None
+    assert nodes[0]["version"] is None
+    assert nodes[0]["executor_enabled"] is False
+    assert nodes[0]["last_seen"] == NOW
+
+
+def test_status_update_refreshes_advertisement_and_last_seen(tmp_executor_home):
+    grants_db.record_paired_node(NODE_ID, PUBLIC_KEY, "desktop", NOW)
+
+    updated = grants_db.update_paired_node_status(
+        NODE_ID,
+        capabilities = {"os": "darwin", "shell": "zsh", "tools": []},
+        version = "1",
+        executor_enabled = True,
+        now_ms = NOW + 5_000,
+    )
+
+    assert updated is True
+    nodes = grants_db.list_paired_nodes()
+    assert nodes[0]["capabilities"] == {"os": "darwin", "shell": "zsh", "tools": []}
+    assert nodes[0]["executor_enabled"] is True
+    assert nodes[0]["last_seen"] == NOW + 5_000
+
+
+def test_status_update_never_revives_a_revoked_node(tmp_executor_home):
+    grants_db.record_paired_node(NODE_ID, PUBLIC_KEY, "desktop", NOW)
+    assert grants_db.revoke_paired_node(NODE_ID, NOW + 1) is True
+
+    updated = grants_db.update_paired_node_status(
+        NODE_ID,
+        capabilities = {"os": "linux", "shell": "bash", "tools": []},
+        version = "1",
+        executor_enabled = True,
+        now_ms = NOW + 2,
+    )
+
+    assert updated is False
+    assert grants_db.list_paired_nodes()[0]["revoked_at"] is not None

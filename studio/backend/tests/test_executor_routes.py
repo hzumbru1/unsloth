@@ -436,3 +436,156 @@ def test_grants_post_maps_an_invalid_url_to_400(tmp_studio_root, monkeypatch):
     assert response.status_code == 400
     assert "https://" in response.json()["detail"]
     assert grants_db.list_paired_hubs() == []
+
+
+def _keypair():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    private_key = Ed25519PrivateKey.generate()
+    public_raw = private_key.public_key().public_bytes(
+        encoding = serialization.Encoding.Raw,
+        format = serialization.PublicFormat.Raw,
+    )
+    return private_key, base64.b64encode(public_raw).decode("ascii")
+
+
+def _signed_status(private_key, install_id, now_ms, *, enabled=True):
+    from core.executor.targets import status_payload_bytes
+
+    capabilities = {"os": "linux", "shell": "bash", "tools": []}
+    payload = status_payload_bytes(install_id, now_ms, capabilities, "1", enabled)
+    return {
+        "capabilities": capabilities,
+        "version": "1",
+        "executor_enabled": enabled,
+        "timestamp_ms": now_ms,
+        "signature": base64.b64encode(private_key.sign(payload)).decode("ascii"),
+    }
+
+
+def test_pair_records_advertised_capabilities(tmp_studio_root):
+    code = grants_db.issue_pairing_code(_now_ms())
+
+    with _client(None) as client:
+        response = client.post(
+            "/api/executor/pair",
+            json = {
+                **_node_body(code),
+                "capabilities": {"os": "linux", "shell": "bash", "tools": []},
+                "version": "1",
+                "executor_enabled": True,
+            },
+        )
+
+    assert response.status_code == 200
+    nodes = grants_db.list_paired_nodes()
+    assert nodes[0]["capabilities"] == {"os": "linux", "shell": "bash", "tools": []}
+    assert nodes[0]["version"] == "1"
+    assert nodes[0]["executor_enabled"] is True
+    assert nodes[0]["last_seen"] is not None
+
+
+def test_enabled_switch_defaults_off_and_toggles(tmp_studio_root):
+    with _client("owner") as client:
+        assert client.get("/api/executor/enabled").json() == {"enabled": False}
+        assert client.put("/api/executor/enabled", json = {"enabled": True}).json() == {
+            "enabled": True
+        }
+        assert client.get("/api/executor/enabled").json() == {"enabled": True}
+
+
+def test_non_owner_cannot_toggle_enabled(tmp_studio_root, monkeypatch):
+    monkeypatch.setattr(policy, "full_access_permitted", lambda: False)
+
+    with _client("managed") as client:
+        response = client.put("/api/executor/enabled", json = {"enabled": True})
+
+    assert response.status_code == 403
+
+
+def test_signed_status_refreshes_a_node(tmp_studio_root):
+    private_key, public_key = _keypair()
+    code = grants_db.issue_pairing_code(_now_ms())
+    now = _now_ms()
+
+    with _client(None) as client:
+        paired = client.post(
+            "/api/executor/pair",
+            json = {
+                "code": code,
+                "install_id": NODE_ID,
+                "public_key": public_key,
+                "display_name": "desktop",
+            },
+        )
+        assert paired.status_code == 200
+        updated = client.post(
+            f"/api/executor/nodes/{NODE_ID}/status",
+            json = _signed_status(private_key, NODE_ID, now, enabled = True),
+        )
+
+    assert updated.status_code == 200
+    node = updated.json()
+    assert node["executor_enabled"] is True
+    assert node["capabilities"] == {"os": "linux", "shell": "bash", "tools": []}
+    assert node["last_seen"] >= now
+
+
+def test_status_refuses_a_bad_signature(tmp_studio_root):
+    private_key, public_key = _keypair()
+    code = grants_db.issue_pairing_code(_now_ms())
+
+    with _client(None) as client:
+        client.post(
+            "/api/executor/pair",
+            json = {
+                "code": code,
+                "install_id": NODE_ID,
+                "public_key": public_key,
+                "display_name": "desktop",
+            },
+        )
+        body = _signed_status(private_key, NODE_ID, _now_ms())
+        body["signature"] = base64.b64encode(b"x" * 64).decode("ascii")
+        response = client.post(f"/api/executor/nodes/{NODE_ID}/status", json = body)
+
+    assert response.status_code == 400
+    assert "signature" in response.json()["detail"]
+
+
+def test_status_refuses_a_stale_timestamp(tmp_studio_root):
+    private_key, public_key = _keypair()
+    code = grants_db.issue_pairing_code(_now_ms())
+
+    with _client(None) as client:
+        client.post(
+            "/api/executor/pair",
+            json = {
+                "code": code,
+                "install_id": NODE_ID,
+                "public_key": public_key,
+                "display_name": "desktop",
+            },
+        )
+        response = client.post(
+            f"/api/executor/nodes/{NODE_ID}/status",
+            json = _signed_status(private_key, NODE_ID, _now_ms() - 3_600_000),
+        )
+
+    assert response.status_code == 400
+    assert "timestamp" in response.json()["detail"]
+
+
+def test_targets_endpoint_reports_reasons(tmp_studio_root):
+    grants_db.record_paired_node(NODE_ID, NODE_PUBLIC_KEY, "desktop", _now_ms())
+
+    with _client("owner") as client:
+        disabled = client.get(f"/api/executor/targets/{NODE_ID}")
+        unknown = client.get(f"/api/executor/targets/{'c' * 64}")
+
+    assert disabled.status_code == 200
+    assert disabled.json()["reachable"] is False
+    assert disabled.json()["reason"] == "disabled"
+    assert unknown.status_code == 200
+    assert unknown.json()["reason"] == "unknown"

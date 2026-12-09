@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from auth import policy
 from auth.authentication import get_current_subject, require_ui_session
 from core.executor import grants_db
+from core.executor.capabilities import EXECUTOR_PROTOCOL_VERSION, node_capabilities
 from core.executor.hub_verify import (
     HubIdentity,
     InvalidHubUrl,
@@ -32,6 +33,13 @@ from core.executor.hub_verify import (
     verify_hub,
 )
 from core.executor.identity import NodeIdentity, node_identity
+from core.executor.targets import (
+    MAX_STATUS_SKEW_MS,
+    resolve_executor_target,
+    status_payload_bytes,
+    verify_node_status_signature,
+)
+from utils.executor_enabled import get_executor_enabled, set_executor_enabled
 from utils.install_role import get_install_role, set_install_role
 
 router = APIRouter()
@@ -41,10 +49,20 @@ _HUB_TIMEOUT_S = 8.0
 _INSTALL_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _PUBLIC_KEY_BYTES = 32
 _MAX_DISPLAY_NAME = 120
+_MAX_VERSION = 64
+_MAX_CAPABILITIES = 32
 
 
 class RoleResponse(BaseModel):
     role: str
+
+
+class EnabledResponse(BaseModel):
+    enabled: bool
+
+
+class EnabledPayload(BaseModel):
+    enabled: bool
 
 
 class IdentityResponse(BaseModel):
@@ -67,11 +85,28 @@ class PairPayload(BaseModel):
     install_id: str = Field(..., max_length = 64)
     public_key: str = Field(..., max_length = 64)
     display_name: str = Field(default = "", max_length = _MAX_DISPLAY_NAME)
+    # What the node advertises about itself; the hub records it with the grant.
+    capabilities: dict | None = None
+    version: str | None = Field(default = None, max_length = _MAX_VERSION)
+    executor_enabled: bool = False
 
 
 class PairResponse(BaseModel):
     hubInstallId: str
     hubPublicKey: str
+
+
+class NodeStatusPayload(BaseModel):
+    capabilities: dict | None = None
+    version: str | None = Field(default = None, max_length = _MAX_VERSION)
+    executor_enabled: bool = False
+    timestamp_ms: int
+    signature: str = Field(..., min_length = 1, max_length = 512)
+
+
+class StatusRefreshResponse(BaseModel):
+    pushed: int
+    failed: int
 
 
 class GrantPayload(BaseModel):
@@ -125,7 +160,9 @@ def _pair_with_hub(base_url: str, code: str, identity: NodeIdentity) -> HubIdent
 
     This is the outbound pairing call; the code travels only over this connection
     and is never logged. A 400 means the hub refused the code; anything else that
-    is not a valid identity response is treated as an unusable hub.
+    is not a valid identity response is treated as an unusable hub. The node
+    advertises its capabilities, protocol version and executor switch with the
+    pairing, so the hub's grant record is fresh from the first check-in.
     """
     try:
         response = httpx.post(
@@ -135,6 +172,9 @@ def _pair_with_hub(base_url: str, code: str, identity: NodeIdentity) -> HubIdent
                 "install_id": identity.install_id,
                 "public_key": identity.public_key_b64,
                 "display_name": _node_display_name(),
+                "capabilities": node_capabilities(),
+                "version": str(EXECUTOR_PROTOCOL_VERSION),
+                "executor_enabled": get_executor_enabled(),
             },
             timeout = _HUB_TIMEOUT_S,
             follow_redirects = False,
@@ -201,6 +241,101 @@ def update_role(
     return {"role": role}
 
 
+def _push_node_status(identity: NodeIdentity) -> tuple[int, int]:
+    """Push this node's signed status to every hub it is paired with.
+
+    Best effort by design: a hub that is down must not block the local switch
+    that triggered the push, and the next check-in refreshes it. Returns
+    (pushed, failed) counts for the refresh endpoint to report.
+    """
+    payload = {
+        "capabilities": node_capabilities(),
+        "version": str(EXECUTOR_PROTOCOL_VERSION),
+        "executor_enabled": get_executor_enabled(),
+        "timestamp_ms": _now_ms(),
+    }
+    signed = status_payload_bytes(
+        identity.install_id,
+        payload["timestamp_ms"],
+        payload["capabilities"],
+        payload["version"],
+        payload["executor_enabled"],
+    )
+    body = {
+        **payload,
+        "signature": base64.b64encode(identity.sign(signed)).decode("ascii"),
+    }
+    pushed = 0
+    failed = 0
+    for hub in grants_db.list_paired_hubs():
+        if hub.get("revoked_at") is not None:
+            continue
+        try:
+            response = httpx.post(
+                f"{normalize_base_url(hub['base_url'])}/api/executor/nodes/{identity.install_id}/status",
+                json = body,
+                timeout = _HUB_TIMEOUT_S,
+                follow_redirects = False,
+                trust_env = False,
+            )
+            if response.status_code == 200:
+                pushed += 1
+            else:
+                failed += 1
+        except (httpx.HTTPError, ValueError):
+            failed += 1
+    return pushed, failed
+
+
+@router.get("/enabled", response_model = EnabledResponse)
+def read_enabled(_current_subject: str = Depends(get_current_subject)):
+    """Whether this machine offers itself as an executor; off when never set."""
+
+    return {"enabled": get_executor_enabled()}
+
+
+@router.put("/enabled", response_model = EnabledResponse)
+def update_enabled(
+    payload: EnabledPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Set this machine's executor switch, off by default and separate from role.
+
+    Turning the switch on or off checks the machine in with its paired hubs, so
+    the hub's record of the node stays fresh; a hub that cannot be reached does
+    not block the local change.
+    """
+    try:
+        enabled = set_executor_enabled(payload.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    try:
+        identity = node_identity()
+    except RuntimeError:
+        return {"enabled": enabled}
+    _push_node_status(identity)
+    return {"enabled": enabled}
+
+
+@router.post("/status/refresh", response_model = StatusRefreshResponse)
+def refresh_node_status(
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Check this node in with its paired hubs, refreshing their last-seen time.
+
+    Called when the executor panel loads, so a live node stays fresh without a
+    channel. Hubs that cannot be reached are counted, not fatal.
+    """
+    try:
+        identity = node_identity()
+    except RuntimeError as exc:
+        raise HTTPException(status_code = 500, detail = str(exc)) from exc
+    pushed, failed = _push_node_status(identity)
+    return {"pushed": pushed, "failed": failed}
+
+
 @router.get("/identity", response_model = IdentityResponse)
 def read_identity(_current_subject: str = Depends(get_current_subject)):
     """This installation's public identity; the private key never leaves the machine."""
@@ -253,9 +388,20 @@ def pair(payload: PairPayload):
         ) from exc
 
     display_name = payload.display_name.strip()[:_MAX_DISPLAY_NAME] or "Studio node"
+    if payload.capabilities is not None and (
+        not isinstance(payload.capabilities, dict)
+        or len(payload.capabilities) > _MAX_CAPABILITIES
+    ):
+        raise HTTPException(status_code = 422, detail = "Invalid node capabilities.")
     try:
         grants_db.record_paired_node(
-            payload.install_id, payload.public_key, display_name, now
+            payload.install_id,
+            payload.public_key,
+            display_name,
+            now,
+            capabilities = payload.capabilities,
+            version = payload.version,
+            executor_enabled = payload.executor_enabled,
         )
     except grants_db.KeyConflictError as exc:
         raise HTTPException(status_code = 409, detail = str(exc)) from exc
@@ -284,6 +430,66 @@ def revoke_node(
     """Revoke one node grant; a second call reports that nothing changed."""
 
     return {"revoked": grants_db.revoke_paired_node(install_id, _now_ms())}
+
+
+@router.post("/nodes/{install_id}/status")
+def update_node_status(install_id: str, payload: NodeStatusPayload):
+    """Accept one node's signed check-in. Unauthenticated: the node's Ed25519
+    signature over the canonical payload is the credential, verified against
+    the public key pinned at pairing. A replayed status is harmless — it only
+    refreshes last-seen — and a timestamp outside five minutes is refused.
+    """
+    if not _is_install_id(install_id):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    nodes = grants_db.list_paired_nodes()
+    node = next((n for n in nodes if n["node_install_id"] == install_id), None)
+    if node is None:
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    if node.get("revoked_at") is not None:
+        raise HTTPException(status_code = 409, detail = "Executor node grant is revoked.")
+    now = _now_ms()
+    if abs(now - int(payload.timestamp_ms)) > MAX_STATUS_SKEW_MS:
+        raise HTTPException(status_code = 400, detail = "Status timestamp is too old.")
+    if payload.capabilities is not None and (
+        not isinstance(payload.capabilities, dict)
+        or len(payload.capabilities) > _MAX_CAPABILITIES
+    ):
+        raise HTTPException(status_code = 422, detail = "Invalid node capabilities.")
+    signed = status_payload_bytes(
+        install_id,
+        payload.timestamp_ms,
+        payload.capabilities,
+        payload.version,
+        payload.executor_enabled,
+    )
+    if not verify_node_status_signature(node["public_key"], signed, payload.signature):
+        raise HTTPException(status_code = 400, detail = "Status signature is invalid.")
+    if not grants_db.update_paired_node_status(
+        install_id,
+        capabilities = payload.capabilities,
+        version = payload.version,
+        executor_enabled = payload.executor_enabled,
+        now_ms = now,
+    ):
+        raise HTTPException(status_code = 409, detail = "Executor node grant is revoked.")
+    updated = next(
+        n for n in grants_db.list_paired_nodes() if n["node_install_id"] == install_id
+    )
+    return updated
+
+
+@router.get("/targets/{install_id}")
+def check_target(
+    install_id: str,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Resolve one per-chat executor target: whether it can be used right now,
+    and why not when it cannot. No fallback is offered here; the caller shows
+    the reason and blocks the action."""
+    if not _is_install_id(install_id):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    return resolve_executor_target(install_id, _now_ms()).as_dict()
 
 
 @router.post("/grants")

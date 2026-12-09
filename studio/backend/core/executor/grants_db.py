@@ -15,6 +15,7 @@ tables: the same install can act as both without one list leaking into the other
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 import sqlite3
@@ -67,6 +68,22 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             revoked_at INTEGER
         )
         """
+    )
+    # A node advertises what it can do and when it last checked in; rows paired
+    # before these columns existed backfill last_seen from paired_at below.
+    node_columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(paired_nodes)").fetchall()
+    }
+    for column, spec in (
+        ("capabilities_json", "TEXT"),
+        ("version", "TEXT"),
+        ("last_seen", "INTEGER"),
+        ("executor_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if column not in node_columns:
+            conn.execute(f"ALTER TABLE paired_nodes ADD COLUMN {column} {spec}")
+    conn.execute(
+        "UPDATE paired_nodes SET last_seen = paired_at WHERE last_seen IS NULL"
     )
     conn.execute(
         """
@@ -153,14 +170,40 @@ def redeem_pairing_code(code: str, now_ms: int) -> bool:
         conn.close()
 
 
+def _capabilities_json(capabilities: dict | None) -> str | None:
+    if capabilities is None:
+        return None
+    return json.dumps(capabilities, sort_keys = True, separators = (",", ":"))
+
+
+def _node_from_row(row: sqlite3.Row) -> dict:
+    node = dict(row)
+    raw = node.pop("capabilities_json", None)
+    try:
+        node["capabilities"] = json.loads(raw) if raw else None
+    except (TypeError, ValueError):
+        node["capabilities"] = None
+    node["executor_enabled"] = bool(node.get("executor_enabled"))
+    return node
+
+
 def record_paired_node(
-    node_install_id: str, public_key: str, display_name: str, now_ms: int
+    node_install_id: str,
+    public_key: str,
+    display_name: str,
+    now_ms: int,
+    *,
+    capabilities: dict | None = None,
+    version: str | None = None,
+    executor_enabled: bool = False,
+    last_seen_ms: int | None = None,
 ) -> None:
     """Record or refresh one node grant; a fresh pairing clears an earlier revoke.
 
     An unrevoked grant with a different key is refused: re-pairing must not silently
     rebind a pinned identity. The same key is idempotent, and a revoked grant may be
-    replaced by a new key.
+    replaced by a new key. Pairing also records what the node advertised about
+    itself; a re-pair refreshes the advertisement and the last-seen time.
     """
     conn = _connection()
     try:
@@ -180,15 +223,28 @@ def record_paired_node(
             )
         conn.execute(
             """
-            INSERT INTO paired_nodes (node_install_id, public_key, display_name, paired_at, revoked_at)
-            VALUES (?, ?, ?, ?, NULL)
+            INSERT INTO paired_nodes (node_install_id, public_key, display_name, paired_at, revoked_at, capabilities_json, version, last_seen, executor_enabled)
+            VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)
             ON CONFLICT(node_install_id) DO UPDATE SET
                 public_key = excluded.public_key,
                 display_name = excluded.display_name,
                 paired_at = excluded.paired_at,
-                revoked_at = NULL
+                revoked_at = NULL,
+                capabilities_json = excluded.capabilities_json,
+                version = excluded.version,
+                last_seen = excluded.last_seen,
+                executor_enabled = excluded.executor_enabled
             """,
-            (node_install_id, public_key, display_name, int(now_ms)),
+            (
+                node_install_id,
+                public_key,
+                display_name,
+                int(now_ms),
+                _capabilities_json(capabilities),
+                version,
+                int(last_seen_ms) if last_seen_ms is not None else int(now_ms),
+                1 if executor_enabled else 0,
+            ),
         )
         conn.commit()
     except BaseException:
@@ -198,14 +254,47 @@ def record_paired_node(
         conn.close()
 
 
+def update_paired_node_status(
+    node_install_id: str,
+    *,
+    capabilities: dict | None,
+    version: str | None,
+    executor_enabled: bool,
+    now_ms: int,
+) -> bool:
+    """Refresh one node's advertisement and last-seen time; ``False`` when the node
+    is unknown or revoked. A status update never revives a revoked grant."""
+    conn = _connection()
+    try:
+        cursor = conn.execute(
+            """
+            UPDATE paired_nodes
+               SET capabilities_json = ?, version = ?, last_seen = ?, executor_enabled = ?
+             WHERE node_install_id = ? AND revoked_at IS NULL
+            """,
+            (
+                _capabilities_json(capabilities),
+                version,
+                int(now_ms),
+                1 if executor_enabled else 0,
+                node_install_id,
+            ),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
 def list_paired_nodes() -> list[dict]:
     conn = _connection()
     try:
         rows = conn.execute(
-            "SELECT node_install_id, public_key, display_name, paired_at, revoked_at "
+            "SELECT node_install_id, public_key, display_name, paired_at, revoked_at, "
+            "capabilities_json, version, last_seen, executor_enabled "
             "FROM paired_nodes ORDER BY paired_at, node_install_id"
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [_node_from_row(row) for row in rows]
     finally:
         conn.close()
 
