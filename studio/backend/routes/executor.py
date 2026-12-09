@@ -20,12 +20,12 @@ import time
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from auth import policy
 from auth.authentication import get_current_subject, require_ui_session
-from core.executor import grants_db
+from core.executor import audit, grants_db
 from core.executor.capabilities import EXECUTOR_PROTOCOL_VERSION, node_capabilities
 from core.executor.channel import (
     HEARTBEAT_TIMEOUT_S,
@@ -34,7 +34,16 @@ from core.executor.channel import (
     registry,
     validate_frame,
 )
-from core.executor.dispatch import dispatch_tool_request
+from core.executor.dispatch import (
+    ACTOR_OWNER,
+    ChatBusyError,
+    dispatch_tool_request,
+)
+from core.executor.limits import (
+    RateLimitError,
+    validate_chat_requests_per_minute,
+    validate_max_runs_per_chat,
+)
 from core.executor.node_channel import (
     channel_task_running,
     ensure_node_channels_started,
@@ -163,12 +172,37 @@ class TierResponse(BaseModel):
 
 
 class NodeLimitsPayload(BaseModel):
-    max_concurrent_runs: int
+    max_concurrent_runs: int | None = None
+    # Per-chat fairness limits, optional so one call can change the node
+    # ceiling, the per-chat cap, the per-chat rate, or any combination.
+    # A missing field leaves that limit as it is.
+    max_runs_per_chat: int | None = None
+    chat_requests_per_minute: int | None = None
 
 
 class NodeLimitsResponse(BaseModel):
     node_install_id: str
     max_concurrent_runs: int
+    max_runs_per_chat: int
+    chat_requests_per_minute: int
+
+
+class AuditEntry(BaseModel):
+    id: int
+    ts_ms: int
+    event: str
+    node_install_id: str | None = None
+    chat_id: str | None = None
+    request_id: str | None = None
+    actor: str | None = None
+    outcome: str | None = None
+    reason: str | None = None
+    detail: str | None = None
+
+
+class AuditResponse(BaseModel):
+    entries: list[AuditEntry]
+    count: int
 
 
 class LocalLimitsPayload(BaseModel):
@@ -525,21 +559,122 @@ def update_node_limits(
     _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
 ):
-    """Set the hub's ceiling on simultaneous runs dispatched to one node.
+    """Set the hub's limits for one node: the ceiling on simultaneous runs
+    dispatched to it, and the per-chat fairness limits on top.
 
-    Owner-only, 1–8. This bounds dispatch from this hub; it does not touch
-    the node's own ceiling, and it applies to the next dispatch, never to a
-    run already going.
+    Owner-only. ``max_concurrent_runs`` is 1–8, ``max_runs_per_chat`` 1–8,
+    ``chat_requests_per_minute`` 1–600; a field left out is left as it is.
+    These bound dispatch from this hub; they do not touch the node's own
+    ceiling, and they apply to the next dispatch, never to a run already
+    going. A change is an audit row, so a raised limit is traceable.
     """
     if not _is_install_id(install_id):
         raise HTTPException(status_code = 404, detail = "Executor node not found.")
     try:
-        limit = validate_max_concurrent_runs(payload.max_concurrent_runs)
+        limit = (
+            validate_max_concurrent_runs(payload.max_concurrent_runs)
+            if payload.max_concurrent_runs is not None
+            else None
+        )
+        chat_cap = (
+            validate_max_runs_per_chat(payload.max_runs_per_chat)
+            if payload.max_runs_per_chat is not None
+            else None
+        )
+        chat_rate = (
+            validate_chat_requests_per_minute(payload.chat_requests_per_minute)
+            if payload.chat_requests_per_minute is not None
+            else None
+        )
     except ValueError as exc:
         raise HTTPException(status_code = 400, detail = str(exc)) from exc
-    if not grants_db.set_paired_node_limit(install_id, limit):
+    node = next(
+        (
+            n
+            for n in grants_db.list_paired_nodes()
+            if n["node_install_id"] == install_id
+        ),
+        None,
+    )
+    if node is None or node.get("revoked_at") is not None:
         raise HTTPException(status_code = 404, detail = "Executor node not found.")
-    return {"node_install_id": install_id, "max_concurrent_runs": limit}
+    before = (
+        node.get("max_concurrent_runs"),
+        node.get("max_runs_per_chat"),
+        node.get("chat_requests_per_minute"),
+    )
+    if limit is not None and not grants_db.set_paired_node_limit(install_id, limit):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    if chat_cap is not None or chat_rate is not None:
+        updated = grants_db.set_paired_node_chat_limits(
+            install_id,
+            max_runs_per_chat = chat_cap,
+            chat_requests_per_minute = chat_rate,
+        )
+        if updated is None:
+            raise HTTPException(status_code = 404, detail = "Executor node not found.")
+        node = updated
+    else:
+        node = next(
+            (
+                n
+                for n in grants_db.list_paired_nodes()
+                if n["node_install_id"] == install_id
+            ),
+            node,
+        )
+    after = (
+        node.get("max_concurrent_runs"),
+        node.get("max_runs_per_chat"),
+        node.get("chat_requests_per_minute"),
+    )
+    if before != after:
+        audit.record_event(
+            audit.EVENT_CEILING_CHANGED,
+            node_install_id = install_id,
+            actor = ACTOR_OWNER,
+            outcome = "changed",
+            detail = (
+                "Hub limits changed: concurrent runs "
+                f"{before[0]} -> {after[0]}, runs per chat "
+                f"{before[1]} -> {after[1]}, requests per minute per chat "
+                f"{before[2]} -> {after[2]}."
+            ),
+        )
+    return {
+        "node_install_id": install_id,
+        "max_concurrent_runs": node.get("max_concurrent_runs"),
+        "max_runs_per_chat": node.get("max_runs_per_chat"),
+        "chat_requests_per_minute": node.get("chat_requests_per_minute"),
+    }
+
+
+@router.get("/audit", response_model = AuditResponse)
+def list_audit(
+    node_install_id: str | None = Query(default = None),
+    chat_id: str | None = Query(default = None),
+    request_id: str | None = Query(default = None),
+    event: str | None = Query(default = None),
+    limit: int = Query(default = 100, ge = 1, le = 500),
+    offset: int = Query(default = 0, ge = 0),
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """The hub's audit log, newest first, owner-only.
+
+    Filters by node, chat, request or event; ``limit`` caps the page at
+    500. The log is append-only: there is no edit or delete path, here or
+    anywhere else.
+    """
+    entries = audit.list_events(
+        node_install_id = node_install_id,
+        chat_id = chat_id,
+        request_id = request_id,
+        event = event,
+        limit = limit,
+        offset = offset,
+    )
+    return {"entries": entries, "count": len(entries)}
 
 
 @router.delete("/nodes/{install_id}", response_model = RevokedResponse)
@@ -550,7 +685,16 @@ def revoke_node(
 ):
     """Revoke one node grant; a second call reports that nothing changed."""
 
-    return {"revoked": grants_db.revoke_paired_node(install_id, _now_ms())}
+    revoked = grants_db.revoke_paired_node(install_id, _now_ms())
+    if revoked:
+        audit.record_event(
+            audit.EVENT_GRANT_REVOKED,
+            node_install_id = install_id,
+            actor = ACTOR_OWNER,
+            outcome = "revoked",
+            detail = "The hub revoked this node's grant.",
+        )
+    return {"revoked": revoked}
 
 
 @router.post("/nodes/{install_id}/status")
@@ -665,6 +809,23 @@ async def send_tool_request(
             detail = (
                 f"Executor node is already running {exc.active} command(s) "
                 f"(limit {exc.limit})."
+            ),
+        ) from exc
+    except ChatBusyError as exc:
+        raise HTTPException(
+            status_code = 409,
+            detail = (
+                f"This chat is already running {exc.active} command(s) on "
+                f"the executor node (limit {exc.limit} per chat)."
+            ),
+        ) from exc
+    except RateLimitError as exc:
+        raise HTTPException(
+            status_code = 429,
+            detail = (
+                f"This chat dispatched too many tool requests to the "
+                f"executor node (limit {exc.limit} per minute). "
+                f"Retry after {exc.retry_after_ms} ms."
             ),
         ) from exc
     except TierDeniedError as exc:
@@ -795,6 +956,16 @@ async def executor_channel(websocket: WebSocket):
         return
     node, refusal = check_hello(hello, now)
     if refusal is not None or node is None:
+        audit.record_event(
+            audit.EVENT_CHANNEL_REFUSED,
+            node_install_id = hello.get("install_id")
+            if isinstance(hello, dict)
+            else None,
+            actor = hello.get("install_id") if isinstance(hello, dict) else None,
+            outcome = "refused",
+            reason = refusal.reason if refusal is not None else "bad_hello",
+            detail = refusal.detail if refusal is not None else "",
+        )
         await websocket.send_json({"type": "error", "detail": refusal.detail})
         await websocket.close(code = 1008, reason = refusal.reason)
         return
@@ -820,6 +991,13 @@ async def executor_channel(websocket: WebSocket):
     )
     registry.register(connection)
     grants_db.touch_node_last_seen(node["node_install_id"], now)
+    audit.record_event(
+        audit.EVENT_CHANNEL_CONNECTED,
+        node_install_id = node["node_install_id"],
+        actor = node["node_install_id"],
+        outcome = "connected",
+        detail = "The node's authenticated channel connected.",
+    )
     # The hello carries the tier this node enforces for the grant; record
     # what the node sent, so the hub's dispatch check uses the live ceiling.
     advertised = _advertised_tier(hello.get("capabilities"))
@@ -947,6 +1125,13 @@ async def executor_channel(websocket: WebSocket):
     except WebSocketDisconnect:
         return
     finally:
+        audit.record_event(
+            audit.EVENT_CHANNEL_DISCONNECTED,
+            node_install_id = node["node_install_id"],
+            actor = node["node_install_id"],
+            outcome = "disconnected",
+            detail = "The node's channel closed.",
+        )
         registry.unregister(node["node_install_id"], websocket)
 
 
@@ -1048,7 +1233,25 @@ def update_grant_tier(
     )
     if hub is None or hub.get("revoked_at") is not None:
         raise HTTPException(status_code = 404, detail = "Executor hub not found.")
+    previous_tier = get_node_tier(hub_install_id)
     set_node_tier(hub_install_id, tier)
+    if previous_tier != tier:
+        # The node's local log names this install as the node; the hub
+        # is the grant the tier belongs to, named in the detail.
+        try:
+            own_install_id = node_identity().install_id
+        except RuntimeError:
+            own_install_id = None
+        audit.record_event(
+            audit.EVENT_TIER_CHANGED,
+            node_install_id = own_install_id,
+            actor = ACTOR_OWNER,
+            outcome = "changed",
+            detail = (
+                f"Permission tier for hub {hub_install_id[:12]}… changed: "
+                f"{previous_tier} -> {tier}."
+            ),
+        )
     try:
         identity = node_identity()
         _push_node_status(identity)
@@ -1081,7 +1284,23 @@ def update_local_limits(
         limit = validate_max_concurrent_runs(payload.max_concurrent_runs)
     except ValueError as exc:
         raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    previous = get_node_max_concurrent_runs()
     set_node_max_concurrent_runs(limit)
+    if previous != limit:
+        try:
+            own_install_id = node_identity().install_id
+        except RuntimeError:
+            own_install_id = None
+        audit.record_event(
+            audit.EVENT_CEILING_CHANGED,
+            node_install_id = own_install_id,
+            actor = ACTOR_OWNER,
+            outcome = "changed",
+            detail = (
+                "This node's own ceiling changed: "
+                f"{previous} -> {limit} concurrent runs."
+            ),
+        )
     return {"max_concurrent_runs": limit}
 
 
@@ -1100,4 +1319,15 @@ def revoke_grant(
     revoked = grants_db.revoke_paired_hub(hub_install_id, _now_ms())
     if revoked:
         stop_node_channel(hub_install_id)
+        try:
+            own_install_id = node_identity().install_id
+        except RuntimeError:
+            own_install_id = None
+        audit.record_event(
+            audit.EVENT_GRANT_REVOKED,
+            node_install_id = own_install_id,
+            actor = ACTOR_OWNER,
+            outcome = "revoked",
+            detail = f"The node revoked its grant for hub {hub_install_id[:12]}….",
+        )
     return {"revoked": revoked}

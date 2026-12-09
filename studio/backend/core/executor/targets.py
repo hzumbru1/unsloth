@@ -51,6 +51,12 @@ class TargetResolution:
     # the panel share one source instead of re-reading the grant store.
     tier: str = "approve"
     max_concurrent_runs: int = 2
+    # The hub's per-chat fairness limits for this node: how many runs one
+    # chat may hold at once, and how many requests it may dispatch in a
+    # rolling minute. They travel here so dispatch enforces them from the
+    # same resolution as the node ceiling.
+    max_runs_per_chat: int = 1
+    chat_requests_per_minute: int = 30
 
     def as_dict(self) -> dict:
         return {
@@ -64,6 +70,8 @@ class TargetResolution:
             "version": self.version,
             "tier": self.tier,
             "max_concurrent_runs": self.max_concurrent_runs,
+            "max_runs_per_chat": self.max_runs_per_chat,
+            "chat_requests_per_minute": self.chat_requests_per_minute,
         }
 
 
@@ -103,6 +111,10 @@ def resolve_executor_target(node_install_id: str, now_ms: int) -> TargetResoluti
         reason = "unreachable"
     else:
         reason = None
+    from core.executor.limits import (
+        DEFAULT_CHAT_REQUESTS_PER_MINUTE,
+        DEFAULT_MAX_RUNS_PER_CHAT,
+    )
     from core.executor.tiers import (
         DEFAULT_MAX_CONCURRENT_RUNS,
         normalize_tier,
@@ -120,6 +132,10 @@ def resolve_executor_target(node_install_id: str, now_ms: int) -> TargetResoluti
         tier = normalize_tier(node.get("tier")),
         max_concurrent_runs = node.get("max_concurrent_runs")
         or DEFAULT_MAX_CONCURRENT_RUNS,
+        max_runs_per_chat = node.get("max_runs_per_chat")
+        or DEFAULT_MAX_RUNS_PER_CHAT,
+        chat_requests_per_minute = node.get("chat_requests_per_minute")
+        or DEFAULT_CHAT_REQUESTS_PER_MINUTE,
     )
 
 

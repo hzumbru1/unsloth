@@ -81,11 +81,42 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         ("executor_enabled", "INTEGER NOT NULL DEFAULT 0"),
         ("tier", "TEXT"),
         ("max_concurrent_runs", "INTEGER NOT NULL DEFAULT 2"),
+        ("max_runs_per_chat", "INTEGER NOT NULL DEFAULT 1"),
+        ("chat_requests_per_minute", "INTEGER NOT NULL DEFAULT 30"),
     ):
         if column not in node_columns:
             conn.execute(f"ALTER TABLE paired_nodes ADD COLUMN {column} {spec}")
     conn.execute(
         "UPDATE paired_nodes SET last_seen = paired_at WHERE last_seen IS NULL"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS executor_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_ms INTEGER NOT NULL,
+            event TEXT NOT NULL,
+            node_install_id TEXT,
+            chat_id TEXT,
+            request_id TEXT,
+            actor TEXT,
+            outcome TEXT,
+            reason TEXT,
+            detail TEXT
+        )
+        """
+    )
+    # Newest-first reads by node, chat or request are the audit page's queries.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_executor_audit_node_ts "
+        "ON executor_audit (node_install_id, ts_ms DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_executor_audit_chat_ts "
+        "ON executor_audit (chat_id, ts_ms DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_executor_audit_request "
+        "ON executor_audit (request_id, ts_ms DESC, id DESC)"
     )
     conn.execute(
         """
@@ -189,6 +220,10 @@ def _capabilities_json(capabilities: dict | None) -> str | None:
 
 
 def _node_from_row(row: sqlite3.Row) -> dict:
+    from core.executor.limits import (
+        normalize_chat_requests_per_minute,
+        normalize_max_runs_per_chat,
+    )
     from core.executor.tiers import (
         DEFAULT_MAX_CONCURRENT_RUNS,
         MAX_CONCURRENT_RUNS_LIMIT,
@@ -213,6 +248,15 @@ def _node_from_row(row: sqlite3.Row) -> dict:
     node["max_concurrent_runs"] = min(
         max(limit, 1), MAX_CONCURRENT_RUNS_LIMIT
     ) if limit else DEFAULT_MAX_CONCURRENT_RUNS
+    # Per-chat fairness limits, added with the audit slice: a row written
+    # before them, or a hand-edited one outside the range, reads as the
+    # default, so a stale row can never lift the fairness cap.
+    node["max_runs_per_chat"] = normalize_max_runs_per_chat(
+        node.get("max_runs_per_chat")
+    )
+    node["chat_requests_per_minute"] = normalize_chat_requests_per_minute(
+        node.get("chat_requests_per_minute")
+    )
     return node
 
 
@@ -371,7 +415,7 @@ def list_paired_nodes() -> list[dict]:
         rows = conn.execute(
             "SELECT node_install_id, public_key, display_name, paired_at, revoked_at, "
             "capabilities_json, version, last_seen, executor_enabled, tier, "
-            "max_concurrent_runs "
+            "max_concurrent_runs, max_runs_per_chat, chat_requests_per_minute "
             "FROM paired_nodes ORDER BY paired_at, node_install_id"
         ).fetchall()
         return [_node_from_row(row) for row in rows]
@@ -421,6 +465,57 @@ def set_paired_node_limit(
         return cursor.rowcount > 0
     finally:
         conn.close()
+
+
+def set_paired_node_chat_limits(
+    node_install_id: str,
+    *,
+    max_runs_per_chat: int | None = None,
+    chat_requests_per_minute: int | None = None,
+) -> dict | None:
+    """Store the hub's per-chat fairness limits for one node.
+
+    Owner-set through the limits endpoint; each field is optional, so one
+    call can change the per-chat run cap, the per-chat dispatch rate, or
+    both. Returns the updated node row, or ``None`` when the node is
+    unknown or revoked. Applies to the next dispatch, never to a run
+    already going.
+    """
+    from core.executor.limits import (
+        validate_chat_requests_per_minute,
+        validate_max_runs_per_chat,
+    )
+
+    updates: dict[str, int] = {}
+    if max_runs_per_chat is not None:
+        updates["max_runs_per_chat"] = validate_max_runs_per_chat(max_runs_per_chat)
+    if chat_requests_per_minute is not None:
+        updates["chat_requests_per_minute"] = validate_chat_requests_per_minute(
+            chat_requests_per_minute
+        )
+    if not updates:
+        return None
+    conn = _connection()
+    try:
+        sets = ", ".join(f"{column} = ?" for column in updates)
+        cursor = conn.execute(
+            f"UPDATE paired_nodes SET {sets} "
+            "WHERE node_install_id = ? AND revoked_at IS NULL",
+            (*updates.values(), node_install_id),
+        )
+        conn.commit()
+        if cursor.rowcount == 0:
+            return None
+    finally:
+        conn.close()
+    return next(
+        (
+            node
+            for node in list_paired_nodes()
+            if node["node_install_id"] == node_install_id
+        ),
+        None,
+    )
 
 
 def revoke_paired_node(node_install_id: str, now_ms: int) -> bool:

@@ -27,7 +27,7 @@ import threading
 import time
 from urllib.parse import urlparse, urlunparse
 
-from core.executor import grants_db
+from core.executor import audit, grants_db
 from core.executor.capabilities import EXECUTOR_PROTOCOL_VERSION, node_capabilities
 from core.executor.channel import (
     HEARTBEAT_INTERVAL_S,
@@ -84,6 +84,37 @@ class NodeChannel:
         # process group through the event; nothing keeps running headless.
         self._running: dict[str, asyncio.Task] = {}
         self._run_cancels: dict[str, threading.Event] = {}
+        # This install's id, set once the hello is signed; the node's own
+        # audit rows name it as the node the event happened on.
+        self._own_install_id: str | None = None
+
+    def _audit(
+        self,
+        event: str,
+        *,
+        request_id: str | None = None,
+        chat_id: str | None = None,
+        outcome: str | None = None,
+        reason: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        """One row in this node's local audit log.
+
+        The actor is the hub that sent the request: the node enforces its
+        own policy, but the hub is the party that asked. The hub keeps its
+        own copy of what it observed; this copy survives a channel that
+        dies before the rejection reaches the hub.
+        """
+        audit.record_event(
+            event,
+            node_install_id = self._own_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = self.hub_install_id,
+            outcome = outcome,
+            reason = reason,
+            detail = detail,
+        )
 
     def stop(self) -> None:
         self._stop.set()
@@ -94,7 +125,25 @@ class NodeChannel:
     async def _send(self, websocket, frame: dict) -> None:
         await websocket.send(json.dumps(frame))
 
-    async def _reject(self, websocket, request_id: str, reason: str, detail: str = "") -> None:
+    async def _reject(
+        self,
+        websocket,
+        request_id: str,
+        reason: str,
+        detail: str = "",
+        chat_id: str | None = None,
+    ) -> None:
+        # Every node-side refusal is a row in the node's local audit log,
+        # so a denial is traceable here even when the channel dies before
+        # the rejection reaches the hub.
+        self._audit(
+            audit.EVENT_REJECTED,
+            request_id = request_id,
+            chat_id = chat_id,
+            outcome = "rejected",
+            reason = reason,
+            detail = detail,
+        )
         frame: dict = {
             "type": "tool_reject",
             "request_id": request_id,
@@ -143,6 +192,7 @@ class NodeChannel:
         websocket,
         *,
         request_id: str,
+        chat_id: str | None,
         command: str,
         deadline_ms: int,
         working_folder,
@@ -215,10 +265,34 @@ class NodeChannel:
                     raise
                 result = None
             if result is not None:
+                if result.cancelled:
+                    event, outcome = audit.EVENT_CANCELLED, "cancelled"
+                elif result.status == "ok" and not result.timed_out:
+                    event, outcome = audit.EVENT_COMPLETED, "completed"
+                else:
+                    event, outcome = audit.EVENT_FAILED, "failed"
+                detail = f"Exit code {result.exit_code}."
+                detail += f" Duration {result.duration_ms} ms."
+                if result.timed_out:
+                    detail += " The command timed out."
+                self._audit(
+                    event,
+                    request_id = request_id,
+                    chat_id = chat_id,
+                    outcome = outcome,
+                    detail = detail,
+                )
                 await self._send_result(websocket, request_id, result, started_ms)
             else:
                 # The run task went away without a result; the hub reports
                 # the outcome as a cancellation rather than hanging.
+                self._audit(
+                    audit.EVENT_CANCELLED,
+                    request_id = request_id,
+                    chat_id = chat_id,
+                    outcome = "cancelled",
+                    detail = "The run ended without a result.",
+                )
                 await self._send(
                     websocket,
                     {
@@ -236,9 +310,23 @@ class NodeChannel:
         except asyncio.CancelledError:
             # The channel is going away: kill the process group and do not
             # try to answer on a dead socket.
+            self._audit(
+                audit.EVENT_CANCELLED,
+                request_id = request_id,
+                chat_id = chat_id,
+                outcome = "cancelled",
+                detail = "The channel went away mid-run.",
+            )
             cancel_event.set()
             raise
         except Exception as exc:  # noqa: BLE001 -- a run failure is a result, not a dead channel
+            self._audit(
+                audit.EVENT_FAILED,
+                request_id = request_id,
+                chat_id = chat_id,
+                outcome = "failed",
+                detail = f"Execution error: {exc}",
+            )
             try:
                 await self._send(
                     websocket,
@@ -279,6 +367,9 @@ class NodeChannel:
                 {"type": "error", "detail": "tool_request has no request_id."},
             )
             return
+        chat_id = frame.get("chat_id")
+        if not isinstance(chat_id, str) or not chat_id:
+            chat_id = None
         await self._send(
             websocket, {"type": "tool_ack", "request_id": request_id}
         )
@@ -291,19 +382,20 @@ class NodeChannel:
                 request_id,
                 "unknown_tool",
                 f"This node does not run the tool '{frame.get('tool')}'.",
+                chat_id = chat_id,
             )
             return
         deadline_ms = frame.get("deadline_ms")
         if isinstance(deadline_ms, int) and deadline_ms < self._now_ms():
-            await self._reject(websocket, request_id, "expired")
+            await self._reject(websocket, request_id, "expired", chat_id = chat_id)
             return
         try:
             working_folder = resolve_working_folder(frame.get("working_folder"))
         except FolderOutsideAllowedRoots as exc:
-            await self._reject(websocket, request_id, "bad_working_folder", str(exc))
+            await self._reject(websocket, request_id, "bad_working_folder", str(exc), chat_id = chat_id)
             return
         except ValueError as exc:
-            await self._reject(websocket, request_id, "bad_working_folder", str(exc))
+            await self._reject(websocket, request_id, "bad_working_folder", str(exc), chat_id = chat_id)
             return
         args = frame.get("args") if isinstance(frame.get("args"), dict) else {}
         command = str(args.get("command") or "")
@@ -311,14 +403,15 @@ class NodeChannel:
             kind, detail = classify_terminal_command(command)
         except Exception as exc:  # noqa: BLE001 -- a classifier failure refuses, never runs
             await self._reject(
-                websocket, request_id, "bad_request", f"Could not screen the command: {exc}"
+                websocket, request_id, "bad_request", f"Could not screen the command: {exc}",
+                chat_id = chat_id,
             )
             return
         if kind == "bad_request":
-            await self._reject(websocket, request_id, "bad_request", detail)
+            await self._reject(websocket, request_id, "bad_request", detail, chat_id = chat_id)
             return
         if kind == "blocked":
-            await self._reject(websocket, request_id, "blocked_command", detail)
+            await self._reject(websocket, request_id, "blocked_command", detail, chat_id = chat_id)
             return
         # The tier is this grant's ceiling, read fresh per request: a tier
         # change applies to the next request, never to a running one. The
@@ -351,7 +444,7 @@ class NodeChannel:
             outside_read = outside_read,
         )
         if not allowed:
-            await self._reject(websocket, request_id, tier_reason, tier_detail)
+            await self._reject(websocket, request_id, tier_reason, tier_detail, chat_id = chat_id)
             return
         # The destructive gate owns its reason ("destructive_denied") and
         # runs before the jail, so a destructive command without an
@@ -362,12 +455,13 @@ class NodeChannel:
                 request_id,
                 "destructive_denied",
                 "This command is destructive, so it needs an explicit approval for this request.",
+                chat_id = chat_id,
             )
             return
         try:
             check_command_confined(command, working_folder)
         except JailEscapeError as exc:
-            await self._reject(websocket, request_id, "jail_escape", str(exc))
+            await self._reject(websocket, request_id, "jail_escape", str(exc), chat_id = chat_id)
             return
         node_limit = get_node_max_concurrent_runs()
         if len(self._running) >= node_limit:
@@ -377,8 +471,18 @@ class NodeChannel:
                 "node_busy",
                 f"This node is already running {len(self._running)} command(s) "
                 f"(limit {node_limit}).",
+                chat_id = chat_id,
             )
             return
+        # The run starts here: one audit row for it, so the node's log
+        # shows the start even when the channel dies before the result.
+        self._audit(
+            audit.EVENT_STARTED,
+            request_id = request_id,
+            chat_id = chat_id,
+            outcome = "started",
+            detail = "Terminal command accepted and started on this node.",
+        )
         # The cancel event exists before the run task starts: a tool_cancel
         # that arrives in the meantime must still kill the run, not be lost
         # to the race between accepting the request and starting it.
@@ -388,6 +492,7 @@ class NodeChannel:
             self._run_tool_request(
                 websocket,
                 request_id = request_id,
+                chat_id = chat_id,
                 command = command,
                 deadline_ms = int(deadline_ms) if isinstance(deadline_ms, int) else self._now_ms() + 300_000,
                 working_folder = working_folder,
@@ -438,6 +543,7 @@ class NodeChannel:
         identity = node_identity()
         # The hello advertises this grant's tier, so the hub records the
         # ceiling the node itself enforces; the hub cannot raise it.
+        self._own_install_id = identity.install_id
         from core.executor.tiers import get_node_tier
 
         capabilities = node_capabilities()

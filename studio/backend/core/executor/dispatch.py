@@ -31,15 +31,24 @@ import time
 import uuid
 from typing import Callable
 
+from core.executor import audit
 from core.executor.channel import (
     registry,
     tool_request_envelope,
+)
+from core.executor.limits import (
+    RateLimitError,
+    chat_rate_limiter,
 )
 from core.executor.targets import TargetUnavailableError, resolve_executor_target
 
 # A result that arrives shortly after the deadline still lands instead of
 # being reported as a timeout; past this the hub stops listening.
 TOOL_RESULT_GRACE_S = 10.0
+
+# Every hub-side audit row is written by the installation owner: the
+# executor routes and the tool loops admit no other actor.
+ACTOR_OWNER = "owner"
 
 
 class TierDeniedError(Exception):
@@ -60,6 +69,20 @@ class NodeBusyError(Exception):
             f"{active} commands (limit {limit})."
         )
         self.node_install_id = node_install_id
+        self.limit = limit
+        self.active = active
+
+
+class ChatBusyError(Exception):
+    """One chat already holds its fairness cap of runs on this node."""
+
+    def __init__(self, node_install_id: str, chat_id: str, limit: int, active: int):
+        super().__init__(
+            f"Chat {chat_id} is already running {active} command(s) on "
+            f"{node_install_id} (limit {limit} per chat)."
+        )
+        self.node_install_id = node_install_id
+        self.chat_id = chat_id
         self.limit = limit
         self.active = active
 
@@ -161,6 +184,7 @@ async def dispatch_tool_request(
     working_folder: str | None = None,
     approved: bool = False,
     on_progress: Callable[[str], None] | None = None,
+    request_id: str | None = None,
 ) -> dict:
     """Send one tool request over a node's live channel and await its answer.
 
@@ -169,37 +193,163 @@ async def dispatch_tool_request(
     used, ``ValueError`` for a deadline already past, ``ConnectionError``
     when the channel closes mid-request, and ``TimeoutError`` when the node
     never answers by the deadline plus grace.
+
+    Every decision lands in the audit log: the dispatch, a refusal
+    (tier, node busy, chat busy, rate limit, unreachable), progress
+    milestones (first chunk, then each 100_000 streamed chars — never every
+    chunk), and the terminal outcome. A caller may supply ``request_id``
+    so its own pre-checks and this dispatch share one auditable id; when
+    it does not, one is minted here.
     """
     resolution = resolve_executor_target(node_install_id, _now_ms())
     if not resolution.reachable:
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = resolution.reason,
+            detail = f"Executor target is {resolution.reason}.",
+        )
         raise TargetUnavailableError(resolution.reason or "unknown", node_install_id)
     connection = registry.get(node_install_id)
     if connection is None or connection.websocket is None:
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = "unreachable",
+            detail = "The node has no live channel.",
+        )
         raise TargetUnavailableError("unreachable", node_install_id)
     if int(deadline_ms) < _now_ms():
         raise ValueError("The tool request deadline has already passed.")
     if tool == "terminal":
         # The hub refuses first, so a tier-denied call never crosses the
         # channel; the node re-enforces the same rule on receipt.
-        check_hub_tier(
-            resolution,
-            args = args,
-            working_folder = working_folder,
-            approved = approved,
-        )
+        try:
+            check_hub_tier(
+                resolution,
+                args = args,
+                working_folder = working_folder,
+                approved = approved,
+            )
+        except TierDeniedError as exc:
+            audit.record_event(
+                audit.EVENT_TOOL_REQUEST,
+                node_install_id = node_install_id,
+                chat_id = chat_id,
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "refused",
+                reason = "tier_denied",
+                detail = exc.detail,
+            )
+            raise
     if connection.active_runs >= resolution.max_concurrent_runs:
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = "node_busy",
+            detail = (
+                f"The node is already running {connection.active_runs} "
+                f"command(s) (limit {resolution.max_concurrent_runs})."
+            ),
+        )
         raise NodeBusyError(
             node_install_id,
             resolution.max_concurrent_runs,
             connection.active_runs,
         )
-    request_id = uuid.uuid4().hex
+    chat_active = connection.active_by_chat.get(chat_id, 0)
+    if chat_active >= resolution.max_runs_per_chat:
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = "chat_busy",
+            detail = (
+                f"Chat {chat_id} is already running {chat_active} command(s) "
+                f"on this node (limit {resolution.max_runs_per_chat} per chat)."
+            ),
+        )
+        raise ChatBusyError(
+            node_install_id, chat_id, resolution.max_runs_per_chat, chat_active
+        )
+    # The rate check runs last, after every other gate, so a refused
+    # dispatch never consumes rate budget — and a successful check counts
+    # this dispatch against the chat's rolling minute.
+    try:
+        chat_rate_limiter.check(
+            node_install_id,
+            chat_id,
+            resolution.chat_requests_per_minute,
+            _now_ms(),
+        )
+    except RateLimitError as exc:
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = "rate_limited",
+            detail = (
+                f"Chat {chat_id} dispatched more than "
+                f"{resolution.chat_requests_per_minute} tool requests in a "
+                f"minute; retry after {exc.retry_after_ms} ms."
+            ),
+        )
+        raise
+    if request_id is None:
+        request_id = uuid.uuid4().hex
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     connection.pending[request_id] = future
+    # Progress milestones, not every chunk: the first streamed text, then
+    # each 100_000-char boundary crossed. The callback still forwards
+    # every chunk to the chat; only the audit row is throttled.
+    progress_chars = 0
+    next_milestone = 0
+
+    def _milestone_progress(text: str) -> None:
+        nonlocal progress_chars, next_milestone
+        if on_progress is not None:
+            on_progress(text)
+        progress_chars += len(text)
+        if progress_chars >= next_milestone:
+            audit.record_event(
+                audit.EVENT_PROGRESS,
+                node_install_id = node_install_id,
+                chat_id = chat_id,
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "milestone",
+                detail = f"{progress_chars} chars streamed.",
+            )
+            next_milestone = (
+                progress_chars // audit.PROGRESS_MILESTONE_CHARS + 1
+            ) * audit.PROGRESS_MILESTONE_CHARS
+
     if on_progress is not None:
-        connection.progress[request_id] = on_progress
+        connection.progress[request_id] = _milestone_progress
     connection.active_runs += 1
+    connection.active_by_chat[chat_id] = (
+        connection.active_by_chat.get(chat_id, 0) + 1
+    )
     try:
         await connection.websocket.send_json(
             tool_request_envelope(
@@ -212,15 +362,103 @@ async def dispatch_tool_request(
                 approved = approved,
             )
         )
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "dispatched",
+            detail = f"Tool '{tool}' dispatched to the node.",
+        )
         timeout_s = max(
             0.0, (int(deadline_ms) - _now_ms()) / 1000.0
         ) + TOOL_RESULT_GRACE_S
-        return await asyncio.wait_for(future, timeout = timeout_s)
+        try:
+            outcome = await asyncio.wait_for(future, timeout = timeout_s)
+        except (TimeoutError, asyncio.TimeoutError):
+            audit.record_event(
+                audit.EVENT_FAILED,
+                node_install_id = node_install_id,
+                chat_id = chat_id,
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "failed",
+                reason = "timeout",
+                detail = "The node did not answer the tool request in time.",
+            )
+            raise
+        except ConnectionError:
+            audit.record_event(
+                audit.EVENT_FAILED,
+                node_install_id = node_install_id,
+                chat_id = chat_id,
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "failed",
+                reason = "channel_closed",
+                detail = "The node channel closed during the tool request.",
+            )
+            raise
+        _record_terminal_outcome(
+            outcome, node_install_id, chat_id, request_id
+        )
+        return outcome
     finally:
         connection.active_runs = max(0, connection.active_runs - 1)
+        remaining = connection.active_by_chat.get(chat_id, 0) - 1
+        if remaining > 0:
+            connection.active_by_chat[chat_id] = remaining
+        else:
+            connection.active_by_chat.pop(chat_id, None)
         connection.pending.pop(request_id, None)
         connection.progress.pop(request_id, None)
         connection.acked_request_ids.discard(request_id)
+
+
+def _record_terminal_outcome(
+    outcome: dict, node_install_id: str, chat_id: str, request_id: str
+) -> None:
+    """One audit row for a terminal answer from the node.
+
+    ``completed`` for a run that finished, ``failed`` for a run that
+    errored or timed out, ``cancelled`` for a stopped run, ``rejected``
+    with the node's reason when it refused to run at all. The detail
+    carries the exit status and duration, never the output.
+    """
+    status = outcome.get("status")
+    if status == "rejected":
+        audit.record_event(
+            audit.EVENT_REJECTED,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "rejected",
+            reason = outcome.get("reason"),
+            detail = outcome.get("detail") or "",
+        )
+        return
+    if outcome.get("cancelled"):
+        event, result = audit.EVENT_CANCELLED, "cancelled"
+    elif status == "ok" and not outcome.get("timed_out"):
+        event, result = audit.EVENT_COMPLETED, "completed"
+    else:
+        event, result = audit.EVENT_FAILED, "failed"
+    detail = f"Exit code {outcome.get('exit_code')}."
+    if outcome.get("duration_ms") is not None:
+        detail += f" Duration {outcome.get('duration_ms')} ms."
+    if outcome.get("timed_out"):
+        detail += " The command timed out."
+    audit.record_event(
+        event,
+        node_install_id = node_install_id,
+        chat_id = chat_id,
+        request_id = request_id,
+        actor = ACTOR_OWNER,
+        outcome = result,
+        detail = detail,
+    )
 
 
 async def cancel_tool_request(node_install_id: str, request_id: str) -> bool:
@@ -263,6 +501,9 @@ def execute_remote_terminal_sync(
     display_name = _node_display_name(node_install_id)
     if not command or not command.strip():
         return "No command provided."
+    # The request id is minted here so the pre-check refusals below and
+    # the dispatch share one auditable id; the dispatch uses it as given.
+    request_id = uuid.uuid4().hex
     # Fail fast, before touching the channel: the tier refusal names the
     # tier and the refused class, and a busy node reports its ceiling.
     try:
@@ -274,20 +515,66 @@ def execute_remote_terminal_sync(
             approved = approved,
         )
     except TierDeniedError as exc:
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = "tier_denied",
+            detail = exc.detail,
+        )
         return (
             f"Error: {display_name} refused the terminal call (tier_denied). "
             f"{exc.detail}"
         )
     except TargetUnavailableError as exc:
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = exc.reason,
+            detail = f"Executor target is {exc.reason}.",
+        )
         return (
             f"Error: {display_name} is unavailable ({exc.reason}). "
             "This chat will not run anywhere else."
         )
     if remote_terminal_is_destructive({"command": command}) and not approved:
+        audit.record_event(
+            audit.EVENT_DENIED,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "denied",
+            reason = "destructive_denied",
+            detail = (
+                "This command is destructive, so it needs an explicit "
+                "approval before it runs on the node."
+            ),
+        )
         return (
             f"Error: {display_name} refused the terminal call "
             "(destructive_denied). This command is destructive, so it needs "
             "an explicit approval before it runs on the node."
+        )
+    if remote_terminal_is_destructive({"command": command}) and approved:
+        # The chat's explicit Allow for this request, recorded with the
+        # request id so the run that follows is traceable to its approval.
+        audit.record_event(
+            audit.EVENT_APPROVED,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "approved",
+            reason = "destructive_approved",
+            detail = "A destructive command runs with an explicit approval.",
         )
 
     async def _dispatch() -> dict:
@@ -300,6 +587,7 @@ def execute_remote_terminal_sync(
             working_folder = working_folder,
             approved = approved,
             on_progress = on_output,
+            request_id = request_id,
         )
         return outcome
 
@@ -328,6 +616,16 @@ def execute_remote_terminal_sync(
                 break
             if time.monotonic() >= deadline_wait:
                 request_future.cancel()
+                audit.record_event(
+                    audit.EVENT_FAILED,
+                    node_install_id = node_install_id,
+                    chat_id = chat_id,
+                    request_id = request_id,
+                    actor = ACTOR_OWNER,
+                    outcome = "failed",
+                    reason = "timeout",
+                    detail = "The node did not answer the terminal call in time.",
+                )
                 return (
                     f"Error: {display_name} did not answer the terminal call in time."
                 )
@@ -342,6 +640,19 @@ def execute_remote_terminal_sync(
                 f"Error: {display_name} is already running {exc.active} "
                 f"command(s) (limit {exc.limit}). Wait for one to finish, "
                 "then try again. This chat will not run anywhere else."
+            )
+        except ChatBusyError as exc:
+            return (
+                f"Error: this chat is already running {exc.active} "
+                f"command(s) on {display_name} (limit {exc.limit} per chat). "
+                "Wait for it to finish, then try again. This chat will not "
+                "run anywhere else."
+            )
+        except RateLimitError as exc:
+            return (
+                f"Error: this chat dispatched too many tool requests to "
+                f"{display_name} (limit {exc.limit} per minute). "
+                f"Retry after {exc.retry_after_ms} ms."
             )
         except ValueError as exc:
             return f"Error: {exc}"
@@ -389,6 +700,8 @@ def _node_display_name(node_install_id: str) -> str:
 # Backwards-compatible name: the route used to own the dispatch.
 __all__ = [
     "TOOL_RESULT_GRACE_S",
+    "ACTOR_OWNER",
+    "ChatBusyError",
     "NodeBusyError",
     "TierDeniedError",
     "cancel_tool_request",

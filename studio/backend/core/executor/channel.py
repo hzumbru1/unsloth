@@ -305,6 +305,10 @@ class ChannelConnection:
     # The hub's per-node ceiling (``max_concurrent_runs`` on the grant row)
     # is enforced against this count at dispatch time.
     active_runs: int = 0
+    # Runs in flight per chat, for the per-chat fairness cap: one chat may
+    # not take every slot on the node. Enforced against this count at
+    # dispatch time, next to the per-node ceiling above.
+    active_by_chat: dict[str, int] = field(default_factory = dict, repr = False)
 
     def is_live(self, now_ms: int) -> bool:
         return heartbeat_is_live(self.last_heartbeat_ms, now_ms)

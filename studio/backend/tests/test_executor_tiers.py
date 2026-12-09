@@ -726,6 +726,8 @@ def test_hub_node_limits_route(tmp_studio_root):
         assert response.json() == {
             "node_install_id": NODE_ID,
             "max_concurrent_runs": 3,
+            "max_runs_per_chat": 1,
+            "chat_requests_per_minute": 30,
         }
         nodes = client.get("/api/executor/nodes")
         assert nodes.json()[0]["max_concurrent_runs"] == 3
