@@ -28,6 +28,8 @@ type PairedNode = {
   revoked_at: number | null;
   tier?: string | null;
   max_concurrent_runs?: number;
+  max_runs_per_chat?: number;
+  chat_requests_per_minute?: number;
 };
 
 type PairedHub = {
@@ -38,6 +40,19 @@ type PairedHub = {
   tier?: string | null;
 };
 
+type AuditEntry = {
+  id: number;
+  ts_ms: number;
+  event: string;
+  node_install_id: string | null;
+  chat_id: string | null;
+  request_id: string | null;
+  actor: string | null;
+  outcome: string | null;
+  reason: string | null;
+  detail: string | null;
+};
+
 type State = {
   role: Role | null;
   installIdPrefix: string | null;
@@ -45,6 +60,8 @@ type State = {
   nodes: PairedNode[];
   grants: PairedHub[];
   nodeLimit: number | null;
+  audit: AuditEntry[] | null;
+  auditNodeFilter: string | null;
 };
 
 type Deps = {
@@ -62,6 +79,7 @@ type Controller = {
   revokeGrant: (hubInstallId: string) => Promise<void>;
   setGrantTier: (hubInstallId: string, tier: string) => Promise<void>;
   setNodeLimit: (maxConcurrentRuns: number) => Promise<void>;
+  loadAudit: (nodeInstallId?: string | null) => Promise<void>;
 };
 
 type PanelModule = {
@@ -208,6 +226,8 @@ function viewProps(panel: PanelModule, overrides: Record<string, unknown> = {}) 
     onGrantTierChange: () => undefined,
     onNodeLimitChange: () => undefined,
     onSaveNodeLimit: () => undefined,
+    onAuditNodeFilterChange: () => undefined,
+    onRefreshAudit: () => undefined,
     ...overrides,
   };
 }
@@ -608,4 +628,155 @@ test("the Remote and LAN tab mounts the executor machine panel", () => {
   );
   assert.match(tab, /import \{ ExecutorMachinePanel \}/);
   assert.match(tab, /<ConnectionProfilesPanel\s*\/>[\s\S]{0,120}<ExecutorMachinePanel\s*\/>/);
+});
+
+test("load fetches the audit log and loadAudit filters it by machine", async () => {
+  const panel = loadPanel();
+  const node: PairedNode = {
+    node_install_id: installId("b"),
+    display_name: "Workshop laptop",
+    paired_at: 1,
+    revoked_at: null,
+    max_concurrent_runs: 2,
+    max_runs_per_chat: 1,
+  };
+  const entries: AuditEntry[] = [
+    {
+      id: 2,
+      ts_ms: 1_800_000_000_200,
+      event: "completed",
+      node_install_id: installId("b"),
+      chat_id: "chat-1",
+      request_id: "req-1",
+      actor: "owner",
+      outcome: "completed",
+      reason: null,
+      detail: "Exit code 0. Duration 5 ms.",
+    },
+    {
+      id: 1,
+      ts_ms: 1_800_000_000_100,
+      event: "tool_request",
+      node_install_id: installId("b"),
+      chat_id: "chat-1",
+      request_id: "req-1",
+      actor: "owner",
+      outcome: "refused",
+      reason: "tier_denied",
+      detail: "Tier 'Restricted' does not allow network access.",
+    },
+  ];
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/role") return json({ role: "main" });
+    if (call.path === "/api/executor/identity") {
+      return json({ install_id: installId("a"), public_key: "public", role: "main" });
+    }
+    if (call.path === "/api/executor/nodes") return json([node]);
+    if (call.path.startsWith("/api/executor/audit")) {
+      const filtered = call.path.includes(`node_install_id=${node.node_install_id}`)
+        ? entries
+        : entries;
+      return json({ entries: filtered, count: filtered.length });
+    }
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = controllerFor(panel, wire.fetch);
+
+  await controller.load();
+  assert.equal(controller.getState().audit?.length, 2);
+  assert.equal(controller.getState().audit?.[0]?.event, "completed");
+  assert.equal(controller.getState().auditNodeFilter, null);
+
+  await controller.loadAudit(node.node_install_id);
+  assert.equal(controller.getState().auditNodeFilter, node.node_install_id);
+  assert.ok(
+    wire.calls.some((call) =>
+      call.path.includes(`node_install_id=${node.node_install_id}`),
+    ),
+  );
+
+  await controller.loadAudit(null);
+  assert.equal(controller.getState().auditNodeFilter, null);
+});
+
+test("a failed audit read leaves the panel standing", async () => {
+  const panel = loadPanel();
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/role") return json({ role: "main" });
+    if (call.path === "/api/executor/identity") {
+      return json({ install_id: installId("a"), public_key: "public", role: "main" });
+    }
+    if (call.path === "/api/executor/nodes") return json([]);
+    if (call.path.startsWith("/api/executor/audit")) {
+      return json({ error: "nope" }, 500);
+    }
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = controllerFor(panel, wire.fetch);
+
+  await controller.load();
+  assert.equal(controller.getState().role, "main");
+  assert.equal(controller.getState().audit, null);
+});
+
+test("the audit log renders events with outcome, reason and detail", () => {
+  const panel = loadPanel();
+  const state = {
+    ...panel.emptyExecutorMachineState(),
+    role: "main" as const,
+    nodes: [
+      {
+        node_install_id: installId("b"),
+        display_name: "Workshop laptop",
+        paired_at: 1,
+        revoked_at: null,
+        max_concurrent_runs: 2,
+        max_runs_per_chat: 1,
+      },
+    ],
+    audit: [
+      {
+        id: 1,
+        ts_ms: 1_800_000_000_100,
+        event: "tool_request",
+        node_install_id: installId("b"),
+        chat_id: "chat-1",
+        request_id: "req-1",
+        actor: "owner",
+        outcome: "refused",
+        reason: "tier_denied",
+        detail: "Tier 'Restricted' does not allow network access.",
+      },
+    ] as AuditEntry[],
+  };
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, { state }),
+    ),
+  );
+  assert.match(html, /Audit log/);
+  assert.match(html, /tool_request/);
+  assert.match(html, /refused/);
+  assert.match(html, /tier_denied/);
+  assert.match(html, /does not allow network access/);
+  assert.match(html, /At most 1 per chat/);
+  assert.match(html, /Filter the audit log by machine/);
+});
+
+test("an empty audit log says so instead of rendering rows", () => {
+  const panel = loadPanel();
+  const state = {
+    ...panel.emptyExecutorMachineState(),
+    role: "main" as const,
+    audit: [] as AuditEntry[],
+  };
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, { state }),
+    ),
+  );
+  assert.match(html, /Audit log/);
+  assert.match(html, /No executor events recorded yet/);
 });

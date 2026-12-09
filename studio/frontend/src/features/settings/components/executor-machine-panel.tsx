@@ -59,6 +59,24 @@ export interface ExecutorNode {
   tier?: string | null;
   /** The hub's ceiling on simultaneous runs dispatched to this node. */
   max_concurrent_runs?: number;
+  /** How many runs one chat may hold on this node at once. */
+  max_runs_per_chat?: number;
+  /** How many tool requests one chat may dispatch to this node per minute. */
+  chat_requests_per_minute?: number;
+}
+
+/** One row of the hub's (or this node's) executor audit log. */
+export interface ExecutorAuditEntry {
+  id: number;
+  ts_ms: number;
+  event: string;
+  node_install_id: string | null;
+  chat_id: string | null;
+  request_id: string | null;
+  actor: string | null;
+  outcome: string | null;
+  reason: string | null;
+  detail: string | null;
 }
 
 export interface ExecutorGrant {
@@ -83,6 +101,10 @@ export interface ExecutorMachineState {
   grants: ExecutorGrant[];
   /** This node's own ceiling on simultaneous terminal runs, when known. */
   nodeLimit: number | null;
+  /** The audit log, newest first; null until it has loaded. */
+  audit: ExecutorAuditEntry[] | null;
+  /** The node the audit list is filtered to, or null for all machines. */
+  auditNodeFilter: string | null;
 }
 
 export interface ExecutorMachineControllerDeps {
@@ -104,6 +126,8 @@ export interface ExecutorMachineController {
   setGrantTier: (hubInstallId: string, tier: ExecutorTier) => Promise<void>;
   /** Change this node's own ceiling on simultaneous terminal runs. */
   setNodeLimit: (maxConcurrentRuns: number) => Promise<void>;
+  /** Load the audit log, optionally for one node only. */
+  loadAudit: (nodeInstallId?: string | null) => Promise<void>;
 }
 
 export const LOCAL_MODE_NOTICE =
@@ -125,6 +149,8 @@ export function emptyExecutorMachineState(): ExecutorMachineState {
     nodes: [],
     grants: [],
     nodeLimit: null,
+    audit: null,
+    auditNodeFilter: null,
   };
 }
 
@@ -136,6 +162,8 @@ function copyState(state: ExecutorMachineState): ExecutorMachineState {
     nodes: state.nodes.map((node) => ({ ...node })),
     grants: state.grants.map((grant) => ({ ...grant })),
     nodeLimit: state.nodeLimit,
+    audit: state.audit === null ? null : state.audit.map((entry) => ({ ...entry })),
+    auditNodeFilter: state.auditNodeFilter,
   };
 }
 
@@ -216,6 +244,27 @@ export function createExecutorMachineController(
     state = { ...state, nodeLimit: max_concurrent_runs };
   }
 
+  async function refreshAudit(nodeInstallId?: string | null): Promise<void> {
+    // The log is informative: a hub that cannot serve it must not hide
+    // the rest of the panel, so a failed read leaves the previous list.
+    try {
+      const query = nodeInstallId
+        ? `?node_install_id=${encodeURIComponent(nodeInstallId)}&limit=50`
+        : "?limit=50";
+      const response = await deps.fetch(`/api/executor/audit${query}`);
+      if (!response.ok) return;
+      const { entries } = await readJson<{ entries: ExecutorAuditEntry[] }>(response);
+      if (!Array.isArray(entries)) return;
+      state = {
+        ...state,
+        audit: entries,
+        auditNodeFilter: nodeInstallId ?? null,
+      };
+    } catch {
+      // A missing log is an empty section, not a failed panel.
+    }
+  }
+
   async function load(): Promise<void> {
     // A remote target serves another machine's UI; never ask it about this machine.
     if (targetIsRemote()) return;
@@ -241,6 +290,7 @@ export function createExecutorMachineController(
       await refreshGrants();
       await refreshNodeLimit();
     }
+    await refreshAudit();
   }
 
   async function setRole(role: ExecutorRole): Promise<void> {
@@ -368,6 +418,7 @@ export function createExecutorMachineController(
     revokeGrant,
     setGrantTier,
     setNodeLimit,
+    loadAudit: (nodeInstallId?: string | null) => refreshAudit(nodeInstallId),
   };
 }
 
@@ -407,6 +458,8 @@ interface ExecutorMachinePanelViewProps {
   onGrantTierChange: (hubInstallId: string, tier: ExecutorTier) => void;
   onNodeLimitChange: (value: string) => void;
   onSaveNodeLimit: () => void;
+  onAuditNodeFilterChange: (nodeInstallId: string | null) => void;
+  onRefreshAudit: () => void;
 }
 
 export function ExecutorMachinePanelView({
@@ -427,6 +480,8 @@ export function ExecutorMachinePanelView({
   onGrantTierChange,
   onNodeLimitChange,
   onSaveNodeLimit,
+  onAuditNodeFilterChange,
+  onRefreshAudit,
 }: ExecutorMachinePanelViewProps) {
   return (
     <section className="flex flex-col gap-3 py-3" data-settings-section="executor-machine">
@@ -540,6 +595,9 @@ export function ExecutorMachinePanelView({
                             Tier: {executorTierLabel(node.tier)}
                             {typeof node.max_concurrent_runs === "number"
                               ? ` · At most ${node.max_concurrent_runs} concurrent run${node.max_concurrent_runs === 1 ? "" : "s"}`
+                              : ""}
+                            {typeof node.max_runs_per_chat === "number"
+                              ? ` · At most ${node.max_runs_per_chat} per chat`
                               : ""}
                           </span>
                         </div>
@@ -677,6 +735,67 @@ export function ExecutorMachinePanelView({
               </div>
             </>
           )}
+
+          {state.audit !== null ? (
+            <div className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-medium text-foreground">Audit log</h3>
+                <Button variant="muted" size="sm" onClick={onRefreshAudit} disabled={busy}>
+                  Refresh
+                </Button>
+              </div>
+              {state.nodes.length > 0 ? (
+                <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                  Machine
+                  <select
+                    aria-label="Filter the audit log by machine"
+                    value={state.auditNodeFilter ?? ""}
+                    disabled={busy}
+                    onChange={(event) =>
+                      onAuditNodeFilterChange(event.target.value || null)
+                    }
+                  >
+                    <option value="">All machines</option>
+                    {state.nodes.map((node) => (
+                      <option key={node.node_install_id} value={node.node_install_id}>
+                        {node.display_name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+              {state.audit.length > 0 ? (
+                <ul className="flex flex-col gap-2">
+                  {state.audit.map((entry) => (
+                    <li
+                      key={entry.id}
+                      className="flex flex-col gap-0.5 rounded-lg border border-border/60 px-3 py-2"
+                    >
+                      <span className="text-sm font-medium text-foreground">
+                        {entry.event}
+                        {entry.outcome ? ` · ${entry.outcome}` : ""}
+                        {entry.reason ? ` (${entry.reason})` : ""}
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        {new Date(entry.ts_ms).toLocaleString()}
+                        {entry.node_install_id
+                          ? ` · ${installIdLabel(entry.node_install_id)}…`
+                          : ""}
+                        {entry.chat_id ? ` · chat ${entry.chat_id}` : ""}
+                      </span>
+                      {entry.detail ? (
+                        <span className="text-xs text-muted-foreground">{entry.detail}</span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  No executor events recorded yet.
+                </p>
+              )}
+            </div>
+          ) : null}
         </>
       )}
     </section>
@@ -776,6 +895,10 @@ export function ExecutorMachinePanel({
       onSaveNodeLimit={() =>
         run(() => active.setNodeLimit(Number.parseInt(nodeLimitDraft, 10)))
       }
+      onAuditNodeFilterChange={(nodeInstallId) =>
+        run(() => active.loadAudit(nodeInstallId))
+      }
+      onRefreshAudit={() => run(() => active.loadAudit(active.getState().auditNodeFilter))}
     />
   );
 }
