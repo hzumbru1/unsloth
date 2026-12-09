@@ -1055,3 +1055,87 @@ def test_an_ordinary_text_thread_is_still_admitted():
     legacy stream and the whole feature would quietly stop working while these tests stayed green."""
     messages = [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
     assert _sanitize_request(_model(messages = messages))["stream"] is True
+
+
+import time
+
+NODE_ID = "a" * 64
+OTHER_NODE_ID = "b" * 64
+
+
+def _record_enabled_node(node_id, now_ms):
+    from core.executor import grants_db
+
+    grants_db.reset_schema_state_for_tests()
+    grants_db.record_paired_node(
+        node_id,
+        "dGVzdC1wdWJsaWMta2V5",
+        "desktop",
+        now_ms,
+        executor_enabled = True,
+    )
+
+
+def _seed_executor_thread(thread_id, node_id):
+    now_ms = int(time.time() * 1000)
+    _record_enabled_node(node_id, now_ms)
+    _seed_thread(thread_id = thread_id, user_id = f"user-{thread_id}")
+    studio_db.update_chat_thread(thread_id, {"executor": node_id})
+    return now_ms
+
+
+def test_run_pins_the_threads_executor_target():
+    _seed_executor_thread("thread-exec-pin", NODE_ID)
+
+    run, _created = runs_db.create_run(
+        run_id = "run-exec-pin",
+        owner_subject = "alice",
+        thread_id = "thread-exec-pin",
+        user_message_id = "user-thread-exec-pin",
+        assistant_message_id = "assistant-exec-pin",
+        request_payload = _request(),
+    )
+
+    assert run["executor"] == NODE_ID
+    assert runs_db.get_run("run-exec-pin")["executor"] == NODE_ID
+
+
+def test_run_on_a_plain_chat_thread_pins_nothing(chat_home):
+    run, _created = _create()
+
+    assert run["executor"] is None
+
+
+def test_run_refuses_a_revoked_target():
+    from core.executor import grants_db
+
+    now_ms = _seed_executor_thread("thread-exec-revoked", NODE_ID)
+    grants_db.revoke_paired_node(NODE_ID, now_ms + 1)
+
+    with pytest.raises(ValueError, match = "unavailable: revoked"):
+        runs_db.create_run(
+            run_id = "run-exec-revoked",
+            owner_subject = "alice",
+            thread_id = "thread-exec-revoked",
+            user_message_id = "user-thread-exec-revoked",
+            assistant_message_id = "assistant-exec-revoked",
+            request_payload = _request(),
+        )
+
+
+def test_run_keeps_its_original_target_after_a_switch():
+    _seed_executor_thread("thread-exec-switch", NODE_ID)
+    _record_enabled_node(OTHER_NODE_ID, int(time.time() * 1000))
+
+    run, _created = runs_db.create_run(
+        run_id = "run-exec-switch",
+        owner_subject = "alice",
+        thread_id = "thread-exec-switch",
+        user_message_id = "user-thread-exec-switch",
+        assistant_message_id = "assistant-exec-switch",
+        request_payload = _request(),
+    )
+    studio_db.update_chat_thread("thread-exec-switch", {"executor": OTHER_NODE_ID})
+
+    assert runs_db.get_run("run-exec-switch")["executor"] == NODE_ID
+    assert studio_db.get_chat_thread("thread-exec-switch")["executor"] == OTHER_NODE_ID

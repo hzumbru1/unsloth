@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from typing import Annotated, Any, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
@@ -220,6 +221,9 @@ class ChatThread(BaseModel):
     # Server-set on rename, move or (un)archive.
     modifiedAt: Optional[int] = None
     settings: Optional[ChatThreadSettings] = None
+    # Per-chat executor target: a paired node install id, or None for plain chat.
+    # Null is the default and keeps today's behaviour exactly.
+    executor: Optional[str] = None
 
     @field_serializer("settings")
     def _only_the_keys_the_snapshot_stored(
@@ -314,6 +318,8 @@ class ChatThreadPatch(BaseModel):
     updatedAt: Optional[SqliteInt] = None
     openaiCodeExecContainerId: Optional[str] = None
     anthropicCodeExecContainerId: Optional[str] = None
+    # Per-chat executor target: a paired node install id, or None to clear it.
+    executor: Optional[str] = None
     # Replaces the whole snapshot, except for anything the client could not read.
     settings: Optional[ChatThreadSettings] = None
     # Apply explicit edits, with fallback values for fields this chat has never saved.
@@ -927,6 +933,36 @@ def _missing_thread_error(thread_id: str) -> HTTPException:
     return HTTPException(status_code = 404, detail = f"Thread {thread_id} not found")
 
 
+_EXECUTOR_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_executor_target(executor: Optional[str]) -> None:
+    """Reject a target the hub cannot use right now, before it is stored.
+
+    ``None`` is plain chat and always allowed. Anything else must name a paired
+    node whose grant is unrevoked, whose executor switch is on, and which has
+    checked in recently; the reason travels in the detail so the composer can
+    show it instead of a generic failure.
+    """
+    if executor is None:
+        return
+    if not _EXECUTOR_ID_RE.fullmatch(executor):
+        raise HTTPException(status_code = 400, detail = "Executor target is invalid")
+    from core.executor.targets import TargetUnavailableError, require_executor_target
+
+    try:
+        require_executor_target(executor, int(time.time() * 1000))
+    except TargetUnavailableError as exc:
+        if exc.reason == "unknown":
+            raise HTTPException(
+                status_code = 404, detail = f"Executor node {executor} not found"
+            ) from exc
+        raise HTTPException(
+            status_code = 409,
+            detail = f"Executor target is unavailable: {exc.reason}",
+        ) from exc
+
+
 def _deleted_thread_error(thread_id: str) -> HTTPException:
     return HTTPException(status_code = 410, detail = f"Thread {thread_id} was deleted")
 
@@ -939,6 +975,7 @@ def save_thread(
 ):
     if payload.projectId and get_chat_project(payload.projectId) is None:
         raise _missing_project_error(payload.projectId)
+    _validate_executor_target(payload.executor)
     try:
         with chat_revision_probe(payload.id) as probe:
             saved = upsert_chat_thread(payload.model_dump())
@@ -1000,6 +1037,8 @@ def patch_thread(
             raise HTTPException(status_code = 400, detail = f"{field} cannot be null")
     if patch.get("projectId") and get_chat_project(patch["projectId"]) is None:
         raise _missing_project_error(patch["projectId"])
+    if "executor" in patch:
+        _validate_executor_target(patch.get("executor"))
     settings_write = _settings_write_from_patch(patch)
     try:
         with chat_revision_probe(thread_id) as probe:

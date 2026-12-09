@@ -2286,3 +2286,39 @@ def test_concurrent_chat_settings_patch_seeds_defaults_without_overwriting_anoth
         assert settings == {"systemPrompt": "new prompt", "temperature": 0.7, "topP": 0.9}
     finally:
         connection.close()
+
+
+def test_chat_thread_executor_persists_and_patches(tmp_path, monkeypatch):
+    _reset_studio_db(tmp_path, monkeypatch)
+    node = "a" * 64
+    other = "b" * 64
+
+    studio_db.upsert_chat_thread({**_thread(), "executor": node})
+
+    assert studio_db.get_chat_thread("thread-1")["executor"] == node
+
+    studio_db.update_chat_thread("thread-1", {"executor": other})
+    assert studio_db.get_chat_thread("thread-1")["executor"] == other
+
+    studio_db.update_chat_thread("thread-1", {"executor": None})
+    assert studio_db.get_chat_thread("thread-1")["executor"] is None
+
+
+def test_chat_thread_executor_defaults_to_plain_chat(tmp_path, monkeypatch):
+    _reset_studio_db(tmp_path, monkeypatch)
+
+    studio_db.upsert_chat_thread(_thread())
+
+    assert studio_db.get_chat_thread("thread-1")["executor"] is None
+
+
+def test_chat_thread_whole_record_upsert_keeps_stored_executor(tmp_path, monkeypatch):
+    _reset_studio_db(tmp_path, monkeypatch)
+    node = "a" * 64
+
+    studio_db.upsert_chat_thread({**_thread(), "executor": node})
+    # A whole-record writer rebuilds the record without the target; the stored
+    # target must survive until a PATCH changes or clears it.
+    studio_db.upsert_chat_thread(_thread())
+
+    assert studio_db.get_chat_thread("thread-1")["executor"] == node

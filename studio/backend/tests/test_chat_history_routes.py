@@ -1536,3 +1536,42 @@ def test_revision_route_reads_repeated_thread_ids(monkeypatch):
 
     too_many = "&".join(f"threadId=t{i}" for i in range(chat_history._REVISION_THREADS_MAX + 1))
     assert client.get(f"/api/chat/revision?{too_many}").status_code == 400
+
+
+def test_validate_executor_target_allows_plain_chat_and_rejects_unusable_targets(monkeypatch):
+    import time
+
+    from core.executor import grants_db
+
+    grants_db.reset_schema_state_for_tests()
+    now_ms = int(time.time() * 1000)
+    node_id = "a" * 64
+
+    # None is plain chat and always allowed, even with no nodes at all.
+    chat_history._validate_executor_target(None)
+
+    with pytest.raises(HTTPException) as excinfo:
+        chat_history._validate_executor_target(node_id)
+    assert excinfo.value.status_code == 404
+
+    # A paired node with the switch off cannot be chosen.
+    grants_db.record_paired_node(node_id, "dGVzdC1wdWJsaWMta2V5", "desktop", now_ms)
+    with pytest.raises(HTTPException) as excinfo:
+        chat_history._validate_executor_target(node_id)
+    assert excinfo.value.status_code == 409
+    assert "disabled" in excinfo.value.detail
+
+    # A revoked node cannot be chosen either.
+    grants_db.update_paired_node_status(
+        node_id, capabilities = None, version = None, executor_enabled = True, now_ms = now_ms
+    )
+    grants_db.revoke_paired_node(node_id, now_ms + 1)
+    with pytest.raises(HTTPException) as excinfo:
+        chat_history._validate_executor_target(node_id)
+    assert excinfo.value.status_code == 409
+    assert "revoked" in excinfo.value.detail
+
+    # A malformed id is a client error, not a lookup.
+    with pytest.raises(HTTPException) as excinfo:
+        chat_history._validate_executor_target("not-a-node-id")
+    assert excinfo.value.status_code == 400

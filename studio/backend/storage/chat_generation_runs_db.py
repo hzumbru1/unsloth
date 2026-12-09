@@ -269,6 +269,7 @@ def _prepare_connection() -> tuple[sqlite3.Connection, bool]:
                 for column, spec in (
                     ("progress_at", "INTEGER"),
                     ("progress_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                    ("executor", "TEXT"),
                 ):
                     if column in columns:
                         continue
@@ -374,6 +375,9 @@ def _run_fields(row: sqlite3.Row, request_payload: Any) -> dict[str, Any]:
         "updatedAt": int(row["updated_at"]),
         "startedAt": row["started_at"],
         "completedAt": row["completed_at"],
+        # The executor target pinned when the run was created; a target change
+        # mid-run never moves it. None means plain chat, exactly as before.
+        "executor": row["executor"] if "executor" in row.keys() else None,
     }
 
 
@@ -605,7 +609,9 @@ def create_run(
         if tombstone is not None:
             raise ChatGenerationConflictError("Run ID has already been used")
 
-        thread = conn.execute("SELECT 1 FROM chat_threads WHERE id=?", (thread_id,)).fetchone()
+        thread = conn.execute(
+            "SELECT executor FROM chat_threads WHERE id=?", (thread_id,)
+        ).fetchone()
         user_message = conn.execute(
             "SELECT thread_id, role FROM chat_messages WHERE id=?",
             (user_message_id,),
@@ -618,6 +624,23 @@ def create_run(
             or user_message["role"] != "user"
         ):
             raise ValueError("userMessageId must identify a user message in the thread")
+        # Pin the run to the thread's executor target as it stands right now,
+        # and refuse to start when that target cannot be used. A target change
+        # afterwards applies to the next run, never to this one, and there is
+        # no fallback to another machine or to local execution.
+        pinned_executor = thread["executor"] if "executor" in thread.keys() else None
+        if pinned_executor is not None:
+            from core.executor.targets import (
+                TargetUnavailableError,
+                require_executor_target,
+            )
+
+            try:
+                require_executor_target(pinned_executor, now_ms())
+            except TargetUnavailableError as exc:
+                raise ValueError(
+                    f"Executor target is unavailable: {exc.reason}"
+                ) from exc
         active = conn.execute(
             """SELECT 1 FROM chat_generation_runs
                WHERE thread_id=? AND status IN ('queued','running','cancelling')""",
@@ -686,8 +709,8 @@ def create_run(
                 """INSERT INTO chat_generation_runs
                    (id, owner_subject, thread_id, user_message_id, assistant_message_id,
                     request_hash, request_json, worker_token, status, cancel_requested, last_event_seq,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?)""",
+                    created_at, updated_at, executor)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, ?, ?)""",
                 (
                     run_id,
                     owner_subject,
@@ -699,6 +722,7 @@ def create_run(
                     worker_token,
                     created,
                     created,
+                    pinned_executor,
                 ),
             )
         except sqlite3.IntegrityError as exc:

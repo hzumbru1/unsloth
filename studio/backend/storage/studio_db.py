@@ -594,6 +594,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # The task whose run made this chat; kept after the task is deleted.
     if "scheduled_task_id" not in chat_thread_cols:
         conn.execute("ALTER TABLE chat_threads ADD COLUMN scheduled_task_id TEXT")
+    # Per-chat executor target: a paired node install id, or NULL for plain chat.
+    if "executor" not in chat_thread_cols:
+        conn.execute("ALTER TABLE chat_threads ADD COLUMN executor TEXT")
     # Last rename, move or (un)archive. Null until then.
     if "modified_at" not in chat_thread_cols:
         conn.execute("ALTER TABLE chat_threads ADD COLUMN modified_at INTEGER")
@@ -2342,6 +2345,7 @@ def _chat_thread_from_row(row: sqlite3.Row, include_settings: bool = True) -> di
         "forkTitleBase": data.get("fork_title_base"),
         "modifiedAt": data.get("modified_at"),
         "scheduledTaskId": data.get("scheduled_task_id") or None,
+        "executor": data.get("executor") or None,
     }
     if include_settings:
         thread["settings"] = _json_loads(data.get("settings_json"), None)
@@ -2425,6 +2429,7 @@ def _chat_thread_upsert_values(thread: dict) -> dict:
         if thread.get("settings") is not None
         else None,
         "scheduled_task_id": thread.get("scheduledTaskId"),
+        "executor": thread.get("executor"),
     }
 
 
@@ -2461,6 +2466,10 @@ def chat_thread_upsert_is_noop(thread: dict, stored: dict) -> bool:
         else None,
         "settings_json": _coalesce(new["settings_json"], stored.get("settings_json")),
         "scheduled_task_id": _coalesce(stored.get("scheduled_task_id"), new["scheduled_task_id"]),
+        # A whole-record writer carries whatever it read, which may predate a
+        # target change it did not see; the stored target wins unless the writer
+        # carried one. PATCH is the path that changes or clears the target.
+        "executor": _coalesce(new["executor"], stored.get("executor")),
     }
     return all(
         column in stored and _same_value(value, stored[column]) for column, value in after.items()
@@ -2484,8 +2493,8 @@ def upsert_chat_thread(
         conn.execute(
             """
             INSERT INTO chat_threads
-                (id, title, model_type, model_id, model_gguf_variant, pair_id, project_id, archived, created_at, updated_at, openai_code_exec_container_id, anthropic_code_exec_container_id, forked_from_thread_id, forked_from_message_id, fork_boundary_message_id, fork_title_base, settings_json, scheduled_task_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, title, model_type, model_id, model_gguf_variant, pair_id, project_id, archived, created_at, updated_at, openai_code_exec_container_id, anthropic_code_exec_container_id, forked_from_thread_id, forked_from_message_id, fork_boundary_message_id, fork_title_base, settings_json, scheduled_task_id, executor)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 model_type = excluded.model_type,
@@ -2520,7 +2529,10 @@ def upsert_chat_thread(
                 -- an absent snapshot keeps the stored one: most writers rebuild the record without it.
                 settings_json = COALESCE(excluded.settings_json, chat_threads.settings_json),
                 -- Set by the scheduler when it makes the chat; no later writer changes it.
-                scheduled_task_id = COALESCE(chat_threads.scheduled_task_id, excluded.scheduled_task_id)
+                scheduled_task_id = COALESCE(chat_threads.scheduled_task_id, excluded.scheduled_task_id),
+                -- Absent in a whole-record write keeps the stored target: most writers
+                -- rebuild the record without it, and PATCH is what changes the target.
+                executor = COALESCE(excluded.executor, chat_threads.executor)
             """,
             tuple(_chat_thread_upsert_values(thread).values()),
         )
@@ -2582,6 +2594,7 @@ def update_chat_thread(
             "forked_from_message_id",
             patch.get("forkedFromMessageId"),
         ),
+        "executor": ("executor", patch.get("executor")),
         "settings": (
             "settings_json",
             json.dumps(patch["settings"]) if patch.get("settings") is not None else None,
