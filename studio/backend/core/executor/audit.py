@@ -46,6 +46,14 @@ EVENT_CHANNEL_REFUSED = "channel_refused"
 EVENT_TIER_CHANGED = "tier_changed"
 EVENT_CEILING_CHANGED = "ceiling_changed"
 EVENT_GRANT_REVOKED = "grant_revoked"
+# File transfers: start, completion, failure and cancellation, each with
+# the path, size and hashes — never the file's contents. Progress rows are
+# milestones (each quarter of the file), never every chunk.
+EVENT_TRANSFER_STARTED = "transfer_started"
+EVENT_TRANSFER_PROGRESS = "transfer_progress"
+EVENT_TRANSFER_COMPLETED = "transfer_completed"
+EVENT_TRANSFER_FAILED = "transfer_failed"
+EVENT_TRANSFER_CANCELLED = "transfer_cancelled"
 
 # A detail is a sentence, not a transcript.
 _MAX_DETAIL_CHARS = 2_000

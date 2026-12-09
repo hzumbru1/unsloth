@@ -83,6 +83,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         ("max_concurrent_runs", "INTEGER NOT NULL DEFAULT 2"),
         ("max_runs_per_chat", "INTEGER NOT NULL DEFAULT 1"),
         ("chat_requests_per_minute", "INTEGER NOT NULL DEFAULT 30"),
+        ("max_transfer_bytes", "INTEGER NOT NULL DEFAULT 104857600"),
     ):
         if column not in node_columns:
             conn.execute(f"ALTER TABLE paired_nodes ADD COLUMN {column} {spec}")
@@ -257,6 +258,14 @@ def _node_from_row(row: sqlite3.Row) -> dict:
     node["chat_requests_per_minute"] = normalize_chat_requests_per_minute(
         node.get("chat_requests_per_minute")
     )
+    # The hub's per-node cap on a single transferred file, added with the
+    # files slice: a row written before it, or a hand-edited one outside
+    # the range, reads as the default, so a stale row can never lift the cap.
+    from core.executor.tiers import normalize_max_transfer_bytes
+
+    node["max_transfer_bytes"] = normalize_max_transfer_bytes(
+        node.get("max_transfer_bytes")
+    )
     return node
 
 
@@ -415,7 +424,8 @@ def list_paired_nodes() -> list[dict]:
         rows = conn.execute(
             "SELECT node_install_id, public_key, display_name, paired_at, revoked_at, "
             "capabilities_json, version, last_seen, executor_enabled, tier, "
-            "max_concurrent_runs, max_runs_per_chat, chat_requests_per_minute "
+            "max_concurrent_runs, max_runs_per_chat, chat_requests_per_minute, "
+            "max_transfer_bytes "
             "FROM paired_nodes ORDER BY paired_at, node_install_id"
         ).fetchall()
         return [_node_from_row(row) for row in rows]
@@ -516,6 +526,31 @@ def set_paired_node_chat_limits(
         ),
         None,
     )
+
+
+def set_paired_node_transfer_limit(
+    node_install_id: str, max_transfer_bytes: int
+) -> bool:
+    """Store the hub's per-node cap on a single transferred file.
+
+    ``False`` when unknown or revoked. This is the hub-side knob: it
+    bounds how large a file the hub will send to (or fetch from) this
+    node. It does not touch the node's own cap; the smaller wins.
+    """
+    from core.executor.tiers import validate_max_transfer_bytes
+
+    max_transfer_bytes = validate_max_transfer_bytes(max_transfer_bytes)
+    conn = _connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE paired_nodes SET max_transfer_bytes = ? "
+            "WHERE node_install_id = ? AND revoked_at IS NULL",
+            (int(max_transfer_bytes), node_install_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
 
 
 def revoke_paired_node(node_install_id: str, now_ms: int) -> bool:

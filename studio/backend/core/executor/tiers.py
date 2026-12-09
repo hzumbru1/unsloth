@@ -140,6 +140,19 @@ _GIT_NETWORK_SUBCOMMANDS = frozenset({"clone", "fetch", "pull", "push"})
 DEFAULT_MAX_CONCURRENT_RUNS = 2
 MAX_CONCURRENT_RUNS_LIMIT = 8
 
+# ---------------------------------------------------------------------------
+# File transfer size cap
+# ---------------------------------------------------------------------------
+
+# A single file moved hub<->node may be at most 100 MiB by default: large
+# enough for real project files, small enough that a runaway transfer cannot
+# fill a node's disk or stall the channel. The owner may raise it to 1 GiB
+# on either side (the hub's per-node limit, or the node's own policy); the
+# smaller of the two caps is what a transfer actually faces.
+TRANSFER_CHUNK_SIZE = 256 * 1024
+DEFAULT_MAX_TRANSFER_BYTES = 100 * 1024 * 1024
+MAX_TRANSFER_BYTES_LIMIT = 1024 * 1024 * 1024
+
 
 def validate_tier(tier: object) -> str:
     """Return *tier* when it is one of the three tiers, else raise ValueError."""
@@ -164,6 +177,25 @@ def validate_max_concurrent_runs(value: object) -> int:
     return value
 
 
+def validate_max_transfer_bytes(value: object) -> int:
+    """A per-file transfer cap: an integer number of bytes, 1 to ``MAX_TRANSFER_BYTES_LIMIT``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_transfer_bytes must be an integer")
+    if not 1 <= value <= MAX_TRANSFER_BYTES_LIMIT:
+        raise ValueError(
+            f"max_transfer_bytes must be between 1 and {MAX_TRANSFER_BYTES_LIMIT}"
+        )
+    return value
+
+
+def normalize_max_transfer_bytes(value: object) -> int:
+    """A stored per-file transfer cap, or the default when nothing valid was stored."""
+    try:
+        return validate_max_transfer_bytes(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_TRANSFER_BYTES
+
+
 # ---------------------------------------------------------------------------
 # Node-side policy store
 # ---------------------------------------------------------------------------
@@ -181,6 +213,7 @@ def _default_policy() -> dict:
         "default_tier": DEFAULT_TIER,
         "tiers": {},
         "max_concurrent_runs": DEFAULT_MAX_CONCURRENT_RUNS,
+        "max_transfer_bytes": DEFAULT_MAX_TRANSFER_BYTES,
     }
 
 
@@ -209,6 +242,12 @@ def get_node_policy() -> dict:
     try:
         policy["max_concurrent_runs"] = validate_max_concurrent_runs(
             payload.get("max_concurrent_runs")
+        )
+    except ValueError:
+        pass
+    try:
+        policy["max_transfer_bytes"] = validate_max_transfer_bytes(
+            payload.get("max_transfer_bytes")
         )
     except ValueError:
         pass
@@ -284,6 +323,25 @@ def set_node_max_concurrent_runs(value: int) -> int:
     value = validate_max_concurrent_runs(value)
     policy = get_node_policy()
     policy["max_concurrent_runs"] = value
+    _save_node_policy(policy)
+    return value
+
+
+def get_node_max_transfer_bytes() -> int:
+    """This node's own cap on a single transferred file, in bytes."""
+    return get_node_policy()["max_transfer_bytes"]
+
+
+def set_node_max_transfer_bytes(value: int) -> int:
+    """Store this node's own cap on a single transferred file, in bytes.
+
+    Owner-only through ``PUT /api/executor/limits``. Applies to the next
+    transfer, never to one already going; the hub enforces its own copy
+    before dispatching, and the smaller cap wins.
+    """
+    value = validate_max_transfer_bytes(value)
+    policy = get_node_policy()
+    policy["max_transfer_bytes"] = value
     _save_node_policy(policy)
     return value
 

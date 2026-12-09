@@ -22,18 +22,37 @@ so a Studio install without it still starts; only the channel needs it.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import hashlib
 import json
+import os
 import threading
 import time
+from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 from core.executor import audit, grants_db
 from core.executor.capabilities import EXECUTOR_PROTOCOL_VERSION, node_capabilities
 from core.executor.channel import (
+    FILE_FRAME_TYPES,
     HEARTBEAT_INTERVAL_S,
     backoff_delay_s,
     build_hello,
     validate_frame,
+)
+from core.executor.files import (
+    TRANSFER_CHUNK_SIZE,
+    TransferPathError,
+    chunk_count,
+    discard_partial,
+    partial_path,
+    resolve_transfer_destination,
+    sha256_hex,
+    verified_prefix_bytes,
+    verify_file_hash,
+    write_transfer_manifest,
 )
 from core.executor.identity import node_identity
 from core.executor.terminal import (
@@ -54,6 +73,62 @@ class VersionMismatchError(Exception):
 
 class ChannelStoppedError(Exception):
     """The channel was stopped, or the executor switch / grant went away."""
+
+
+@dataclass
+class _NodeTransferSession:
+    """One file transfer in flight on the node.
+
+    Uploads are event-driven (chunks arrive as frames); downloads stream
+    from a task. Both hold a run slot: the ceiling counts terminal runs
+    and transfers together, so a transfer can make the node busy and a
+    terminal run can make a transfer wait.
+    """
+
+    transfer_id: str
+    chat_id: str | None
+    direction: str
+    relative_path: str
+    destination: Path
+    total_size: int
+    total_sha256: str
+    chunk_size: int
+    chunk_hashes: list[str]
+    # Upload: the next chunk index the node expects. Download: the next
+    # chunk index the node will send.
+    next_index: int = 0
+    transferred_bytes: int = 0
+    # Set on file_cancel, a revoked grant, or a dropped channel. An
+    # asyncio event: the download task races it against the hub's chunk
+    # acks, and every setter runs on the channel loop.
+    cancel_event: asyncio.Event = field(default_factory = asyncio.Event)
+    # Download only: the hub's per-chunk answers, ("ack", index) or
+    # ("error", index, reason).
+    ack_queue: asyncio.Queue = field(default_factory = asyncio.Queue)
+
+
+class _TransferCancelled(Exception):
+    """This node's side of a transfer was cancelled."""
+
+
+def _download_manifest(path: Path) -> tuple[int, str, list[str]]:
+    """Size, whole-file hash and chunk hashes of the file at *path*.
+
+    Runs in a thread: a 100 MiB file is a full read pass before the first
+    chunk goes out, and the channel loop must not block on it.
+    """
+    hasher = hashlib.sha256()
+    hashes: list[str] = []
+    size = 0
+    with Path(path).open("rb") as handle:
+        while True:
+            data = handle.read(TRANSFER_CHUNK_SIZE)
+            if not data:
+                break
+            hasher.update(data)
+            hashes.append(sha256_hex(data))
+            size += len(data)
+    return size, hasher.hexdigest(), hashes
 
 
 def hub_ws_url(base_url: str) -> str:
@@ -84,6 +159,14 @@ class NodeChannel:
         # process group through the event; nothing keeps running headless.
         self._running: dict[str, asyncio.Task] = {}
         self._run_cancels: dict[str, threading.Event] = {}
+        # In-flight file transfers, by transfer id. Uploads are received
+        # frame by frame; downloads stream from a task in
+        # ``_transfer_tasks``. A transfer id is forgotten once the transfer
+        # ends, so a retry with the same id starts a fresh transfer that
+        # resumes from the partial file instead of being ignored as a
+        # duplicate.
+        self._transfer_sessions: dict[str, _NodeTransferSession] = {}
+        self._transfer_tasks: dict[str, asyncio.Task] = {}
         # This install's id, set once the hello is signed; the node's own
         # audit rows name it as the node the event happened on.
         self._own_install_id: str | None = None
@@ -464,12 +547,14 @@ class NodeChannel:
             await self._reject(websocket, request_id, "jail_escape", str(exc), chat_id = chat_id)
             return
         node_limit = get_node_max_concurrent_runs()
-        if len(self._running) >= node_limit:
+        # The ceiling counts terminal runs and file transfers together: a
+        # transfer in flight holds a slot exactly like a run.
+        if len(self._running) + len(self._transfer_sessions) >= node_limit:
             await self._reject(
                 websocket,
                 request_id,
                 "node_busy",
-                f"This node is already running {len(self._running)} command(s) "
+                f"This node is already running {len(self._running) + len(self._transfer_sessions)} command(s) "
                 f"(limit {node_limit}).",
                 chat_id = chat_id,
             )
@@ -501,11 +586,821 @@ class NodeChannel:
         )
         self._running[request_id] = run_task
 
+    # -- File transfers ----------------------------------------------------
+    # Chunked hub<->node moves over the same channel (see
+    # core.executor.files for the resume rules and core.executor.transfers
+    # for the hub driver). Guards run in the same order on both sides:
+    # path inside the working folder, size under this node's cap, tier,
+    # ceiling — and every refusal is a visible file_reject with a named
+    # reason, never a silent drop.
+
+    def _transfer_detail(
+        self, *, path: str, size: int | None, sha256: str | None
+    ) -> str:
+        detail = f"File '{path}'."
+        if size is not None:
+            detail += f" Size {size} bytes."
+        if sha256:
+            detail += f" SHA-256 {sha256}."
+        return detail
+
+    async def _reject_transfer(
+        self,
+        websocket,
+        transfer_id: str,
+        reason: str,
+        detail: str = "",
+        chat_id: str | None = None,
+        *,
+        path: str | None = None,
+        size: int | None = None,
+        sha256: str | None = None,
+    ) -> None:
+        # Every node-side transfer refusal is a row in the node's local
+        # audit log, so a denial is traceable here even when the channel
+        # dies before the rejection reaches the hub.
+        audit_detail = detail
+        if path:
+            audit_detail = (
+                self._transfer_detail(path = path, size = size, sha256 = sha256)
+                + f" Refused: {detail}"
+            )
+        self._audit(
+            audit.EVENT_TRANSFER_FAILED,
+            request_id = transfer_id,
+            chat_id = chat_id,
+            outcome = "refused",
+            reason = reason,
+            detail = audit_detail,
+        )
+        frame: dict = {
+            "type": "file_reject",
+            "transfer_id": transfer_id,
+            "reason": reason,
+        }
+        if detail:
+            frame["detail"] = detail
+        await self._send(websocket, frame)
+
+    def _drop_transfer_session(self, transfer_id: str) -> None:
+        """Forget an in-flight transfer id; the partial file stays for resume."""
+        self._transfer_sessions.pop(transfer_id, None)
+        self._transfer_tasks.pop(transfer_id, None)
+
+    def _transfer_gate_tier(
+        self, *, direction: str, approved: bool
+    ) -> tuple[bool, str, str]:
+        """This grant's tier for a transfer direction.
+
+        An upload is a write inside the working folder: the restricted
+        tier runs it only with an explicit approval bound to this
+        transfer. A download is a read inside the folder, allowed in
+        every tier. The hub enforces the same rule before dispatching.
+        """
+        from core.executor.tiers import check_tier, get_node_tier
+
+        classes = {"write": ["file upload"]} if direction == "upload" else {}
+        return check_tier(
+            get_node_tier(self.hub_install_id),
+            classes = classes,
+            destructive = False,
+            approved = approved,
+            outside_read = None,
+        )
+
+    def _transfer_ceiling_hit(self) -> tuple[bool, int, int]:
+        """Whether the node is at its run ceiling, counting runs and transfers."""
+        from core.executor.tiers import get_node_max_concurrent_runs
+
+        limit = get_node_max_concurrent_runs()
+        active = len(self._running) + len(self._transfer_sessions)
+        return active >= limit, active, limit
+
+    async def _handle_file_upload_start(self, websocket, frame: dict) -> None:
+        transfer_id = frame.get("transfer_id")
+        if not isinstance(transfer_id, str) or not transfer_id:
+            await self._send(
+                websocket,
+                {"type": "error", "detail": "file_upload_start has no transfer_id."},
+            )
+            return
+        chat_id = frame.get("chat_id")
+        if not isinstance(chat_id, str) or not chat_id:
+            chat_id = None
+        if transfer_id in self._transfer_sessions:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "duplicate_transfer",
+                "A transfer with this id is already in flight.",
+                chat_id,
+            )
+            return
+        deadline_ms = frame.get("deadline_ms")
+        if isinstance(deadline_ms, int) and deadline_ms < self._now_ms():
+            await self._reject_transfer(websocket, transfer_id, "expired", chat_id = chat_id)
+            return
+        relative_path = frame.get("path")
+        try:
+            destination = resolve_transfer_destination(
+                relative_path, frame.get("working_folder")
+            )
+        except FolderOutsideAllowedRoots as exc:
+            await self._reject_transfer(
+                websocket, transfer_id, "bad_working_folder", str(exc), chat_id
+            )
+            return
+        except TransferPathError as exc:
+            await self._reject_transfer(
+                websocket, transfer_id, "bad_path", str(exc), chat_id
+            )
+            return
+        total_size = frame.get("total_size")
+        total_sha256 = frame.get("total_sha256")
+        chunk_size = frame.get("chunk_size")
+        hashes = frame.get("chunk_hashes")
+        if (
+            not isinstance(total_size, int)
+            or total_size < 0
+            or not isinstance(total_sha256, str)
+            or not total_sha256
+            or chunk_size != TRANSFER_CHUNK_SIZE
+            or not isinstance(hashes, list)
+            or not all(isinstance(h, str) for h in hashes)
+            or len(hashes) != chunk_count(total_size, TRANSFER_CHUNK_SIZE)
+        ):
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "bad_request",
+                "The upload manifest is invalid.",
+                chat_id,
+                path = str(relative_path),
+            )
+            return
+        from core.executor.tiers import get_node_max_transfer_bytes
+
+        node_cap = get_node_max_transfer_bytes()
+        if total_size > node_cap:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "transfer_too_large",
+                f"The file is {total_size} bytes, over this node's "
+                f"transfer cap of {node_cap} bytes.",
+                chat_id,
+                path = str(relative_path),
+                size = total_size,
+            )
+            return
+        allowed, tier_reason, tier_detail = self._transfer_gate_tier(
+            direction = "upload", approved = frame.get("approved") is True
+        )
+        if not allowed:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                tier_reason,
+                tier_detail,
+                chat_id,
+                path = str(relative_path),
+                size = total_size,
+            )
+            return
+        ceiling_hit, active, limit = self._transfer_ceiling_hit()
+        if ceiling_hit:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "node_busy",
+                f"This node is already running {active} command(s) "
+                f"(limit {limit}).",
+                chat_id,
+                path = str(relative_path),
+                size = total_size,
+            )
+            return
+        # Resume: verify the partial file's chunks against the manifest;
+        # the verified leading bytes are what the hub may skip. The check
+        # reads the partial, so it runs in a thread.
+        resume_offset = await asyncio.to_thread(
+            verified_prefix_bytes,
+            destination,
+            total_size = total_size,
+            total_sha256 = total_sha256,
+            chunk_size = chunk_size,
+            hashes = list(hashes),
+        )
+        partial = partial_path(destination)
+        try:
+            partial.parent.mkdir(parents = True, exist_ok = True)
+            partial.touch(exist_ok = True)
+        except OSError as exc:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "write_error",
+                f"The partial file could not be created: {exc}.",
+                chat_id,
+                path = str(relative_path),
+                size = total_size,
+            )
+            return
+        write_transfer_manifest(
+            destination,
+            total_size = total_size,
+            total_sha256 = total_sha256,
+            chunk_size = chunk_size,
+            hashes = list(hashes),
+        )
+        session = _NodeTransferSession(
+            transfer_id = transfer_id,
+            chat_id = chat_id,
+            direction = "upload",
+            relative_path = str(relative_path),
+            destination = destination,
+            total_size = total_size,
+            total_sha256 = total_sha256,
+            chunk_size = chunk_size,
+            chunk_hashes = list(hashes),
+            next_index = resume_offset // chunk_size if chunk_size else 0,
+            transferred_bytes = resume_offset,
+        )
+        self._transfer_sessions[transfer_id] = session
+        self._audit(
+            audit.EVENT_TRANSFER_STARTED,
+            request_id = transfer_id,
+            chat_id = chat_id,
+            outcome = "started",
+            detail = self._transfer_detail(
+                path = str(relative_path),
+                size = total_size,
+                sha256 = total_sha256,
+            )
+            + (
+                f" Resuming from {resume_offset} of {total_size} bytes."
+                if resume_offset
+                else ""
+            ),
+        )
+        await self._send(
+            websocket,
+            {
+                "type": "file_upload_ready",
+                "transfer_id": transfer_id,
+                "resume_offset": resume_offset,
+            },
+        )
+
+    async def _handle_upload_chunk(self, websocket, frame: dict) -> None:
+        transfer_id = frame.get("transfer_id")
+        index = frame.get("index")
+        if not isinstance(transfer_id, str) or not isinstance(index, int):
+            return
+        session = self._transfer_sessions.get(transfer_id)
+        if session is None or session.direction != "upload":
+            await self._send(
+                websocket,
+                {
+                    "type": "file_chunk_error",
+                    "transfer_id": transfer_id,
+                    "index": index,
+                    "reason": "unknown_transfer",
+                },
+            )
+            return
+        if session.cancel_event.is_set():
+            return
+        data_b64 = frame.get("data")
+        sha256 = frame.get("sha256")
+        if not isinstance(data_b64, str) or not isinstance(sha256, str):
+            await self._send(
+                websocket,
+                {
+                    "type": "file_chunk_error",
+                    "transfer_id": transfer_id,
+                    "index": index,
+                    "reason": "bad_chunk",
+                },
+            )
+            return
+        if index < session.next_index:
+            # A chunk the hub re-sent after a lost ack: already on disk,
+            # so ack it again instead of appending it twice.
+            await self._send(
+                websocket,
+                {
+                    "type": "file_chunk_ack",
+                    "transfer_id": transfer_id,
+                    "index": index,
+                },
+            )
+            return
+        if index != session.next_index:
+            await self._send(
+                websocket,
+                {
+                    "type": "file_chunk_error",
+                    "transfer_id": transfer_id,
+                    "index": index,
+                    "reason": "bad_chunk",
+                },
+            )
+            return
+        try:
+            data = base64.b64decode(data_b64, validate = True)
+        except (binascii.Error, ValueError):
+            await self._send(
+                websocket,
+                {
+                    "type": "file_chunk_error",
+                    "transfer_id": transfer_id,
+                    "index": index,
+                    "reason": "bad_chunk",
+                },
+            )
+            return
+        if sha256_hex(data) != sha256 or sha256 != session.chunk_hashes[index]:
+            await self._send(
+                websocket,
+                {
+                    "type": "file_chunk_error",
+                    "transfer_id": transfer_id,
+                    "index": index,
+                    "reason": "chunk_hash_mismatch",
+                },
+            )
+            return
+        try:
+            with partial_path(session.destination).open("ab") as handle:
+                handle.write(data)
+                handle.flush()
+        except OSError as exc:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "write_error",
+                f"The chunk could not be written: {exc}.",
+                session.chat_id,
+                path = session.relative_path,
+                size = session.total_size,
+                sha256 = session.total_sha256,
+            )
+            self._drop_transfer_session(transfer_id)
+            return
+        session.next_index += 1
+        session.transferred_bytes += len(data)
+        await self._send(
+            websocket,
+            {
+                "type": "file_chunk_ack",
+                "transfer_id": transfer_id,
+                "index": index,
+            },
+        )
+
+    async def _handle_file_upload_finish(self, websocket, frame: dict) -> None:
+        transfer_id = frame.get("transfer_id")
+        if not isinstance(transfer_id, str):
+            return
+        session = self._transfer_sessions.get(transfer_id)
+        if session is None or session.direction != "upload":
+            return
+        if session.cancel_event.is_set():
+            return
+        if session.transferred_bytes != session.total_size:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "incomplete",
+                f"Only {session.transferred_bytes} of {session.total_size} "
+                "bytes arrived; the partial file is kept so a retry resumes.",
+                session.chat_id,
+                path = session.relative_path,
+                size = session.total_size,
+                sha256 = session.total_sha256,
+            )
+            self._drop_transfer_session(transfer_id)
+            return
+        # The whole-file hash is the last check before the file is put in
+        # place; it reads the partial, so it runs in a thread.
+        ok = await asyncio.to_thread(
+            verify_file_hash,
+            partial_path(session.destination),
+            expected_sha256 = session.total_sha256,
+        )
+        if not ok:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "hash_mismatch",
+                "The received bytes do not match the file's hash; the "
+                "partial file is kept so a retry resumes from the good prefix.",
+                session.chat_id,
+                path = session.relative_path,
+                size = session.total_size,
+                sha256 = session.total_sha256,
+            )
+            self._drop_transfer_session(transfer_id)
+            return
+        try:
+            os.replace(
+                partial_path(session.destination), session.destination
+            )
+            discard_partial(session.destination)
+        except OSError as exc:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "write_error",
+                f"The file could not be put in place: {exc}.",
+                session.chat_id,
+                path = session.relative_path,
+                size = session.total_size,
+                sha256 = session.total_sha256,
+            )
+            self._drop_transfer_session(transfer_id)
+            return
+        self._audit(
+            audit.EVENT_TRANSFER_COMPLETED,
+            request_id = transfer_id,
+            chat_id = session.chat_id,
+            outcome = "completed",
+            detail = self._transfer_detail(
+                path = session.relative_path,
+                size = session.total_size,
+                sha256 = session.total_sha256,
+            ),
+        )
+        self._drop_transfer_session(transfer_id)
+        await self._send(
+            websocket,
+            {
+                "type": "file_complete",
+                "transfer_id": transfer_id,
+                "size": session.total_size,
+                "sha256": session.total_sha256,
+            },
+        )
+
+    async def _handle_file_download_start(self, websocket, frame: dict) -> None:
+        transfer_id = frame.get("transfer_id")
+        if not isinstance(transfer_id, str) or not transfer_id:
+            await self._send(
+                websocket,
+                {"type": "error", "detail": "file_download_start has no transfer_id."},
+            )
+            return
+        chat_id = frame.get("chat_id")
+        if not isinstance(chat_id, str) or not chat_id:
+            chat_id = None
+        if transfer_id in self._transfer_sessions:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "duplicate_transfer",
+                "A transfer with this id is already in flight.",
+                chat_id,
+            )
+            return
+        deadline_ms = frame.get("deadline_ms")
+        if isinstance(deadline_ms, int) and deadline_ms < self._now_ms():
+            await self._reject_transfer(websocket, transfer_id, "expired", chat_id = chat_id)
+            return
+        relative_path = frame.get("path")
+        try:
+            destination = resolve_transfer_destination(
+                relative_path, frame.get("working_folder")
+            )
+        except FolderOutsideAllowedRoots as exc:
+            await self._reject_transfer(
+                websocket, transfer_id, "bad_working_folder", str(exc), chat_id
+            )
+            return
+        except TransferPathError as exc:
+            await self._reject_transfer(
+                websocket, transfer_id, "bad_path", str(exc), chat_id
+            )
+            return
+        if not destination.is_file():
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "file_not_found",
+                f"No file at {relative_path} in the working folder.",
+                chat_id,
+                path = str(relative_path),
+            )
+            return
+        from core.executor.tiers import get_node_max_transfer_bytes
+
+        node_cap = get_node_max_transfer_bytes()
+        try:
+            size = destination.stat().st_size
+        except OSError as exc:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "read_error",
+                f"The file could not be read: {exc}.",
+                chat_id,
+                path = str(relative_path),
+            )
+            return
+        if size > node_cap:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "transfer_too_large",
+                f"The file is {size} bytes, over this node's "
+                f"transfer cap of {node_cap} bytes.",
+                chat_id,
+                path = str(relative_path),
+                size = size,
+            )
+            return
+        allowed, tier_reason, tier_detail = self._transfer_gate_tier(
+            direction = "download", approved = frame.get("approved") is True
+        )
+        if not allowed:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                tier_reason,
+                tier_detail,
+                chat_id,
+                path = str(relative_path),
+                size = size,
+            )
+            return
+        ceiling_hit, active, limit = self._transfer_ceiling_hit()
+        if ceiling_hit:
+            await self._reject_transfer(
+                websocket,
+                transfer_id,
+                "node_busy",
+                f"This node is already running {active} command(s) "
+                f"(limit {limit}).",
+                chat_id,
+                path = str(relative_path),
+                size = size,
+            )
+            return
+        # The manifest is a full read pass over the file, in a thread.
+        total_size, total_sha256, hashes = await asyncio.to_thread(
+            _download_manifest, destination
+        )
+        session = _NodeTransferSession(
+            transfer_id = transfer_id,
+            chat_id = chat_id,
+            direction = "download",
+            relative_path = str(relative_path),
+            destination = destination,
+            total_size = total_size,
+            total_sha256 = total_sha256,
+            chunk_size = TRANSFER_CHUNK_SIZE,
+            chunk_hashes = hashes,
+        )
+        self._transfer_sessions[transfer_id] = session
+        self._audit(
+            audit.EVENT_TRANSFER_STARTED,
+            request_id = transfer_id,
+            chat_id = chat_id,
+            outcome = "started",
+            detail = self._transfer_detail(
+                path = str(relative_path),
+                size = total_size,
+                sha256 = total_sha256,
+            ),
+        )
+        await self._send(
+            websocket,
+            {
+                "type": "file_download_ready",
+                "transfer_id": transfer_id,
+                "total_size": total_size,
+                "total_sha256": total_sha256,
+                "chunk_size": TRANSFER_CHUNK_SIZE,
+                "chunk_hashes": hashes,
+            },
+        )
+        task = asyncio.create_task(self._stream_download(websocket, session))
+        self._transfer_tasks[transfer_id] = task
+
+    async def _await_download_ack(
+        self, session: _NodeTransferSession
+    ) -> tuple[str, int, str]:
+        """The hub's answer to one chunk, or a cancellation.
+
+        Races the ack queue against the transfer's cancel event so a
+        cancelled download stops at once instead of waiting for an ack
+        that will never come.
+        """
+        get_task = asyncio.create_task(session.ack_queue.get())
+        cancel_task = asyncio.create_task(session.cancel_event.wait())
+        done, pending = await asyncio.wait(
+            {get_task, cancel_task}, return_when = asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions = True)
+        if cancel_task in done:
+            return ("cancelled", -1, "")
+        return get_task.result()
+
+    async def _stream_download(self, websocket, session: _NodeTransferSession) -> None:
+        """Send one file's chunks, one ack at a time, until it is done.
+
+        A chunk the hub rejects for a hash mismatch is sent once more; a
+        second mismatch, a bad answer, or a cancel ends the transfer. The
+        task is cancelled when the channel drops; the hub's driver fails
+        its own side and the file on the node is untouched.
+        """
+        transfer_id = session.transfer_id
+        try:
+            total_chunks = chunk_count(session.total_size, session.chunk_size)
+            with session.destination.open("rb") as handle:
+                for index in range(total_chunks):
+                    if session.cancel_event.is_set():
+                        raise _TransferCancelled()
+                    start = index * session.chunk_size
+                    end = min(session.total_size, start + session.chunk_size)
+                    handle.seek(start)
+                    data = handle.read(end - start)
+                    if len(data) != end - start:
+                        raise OSError("The file changed while it was being read.")
+                    frame = {
+                        "type": "file_chunk",
+                        "transfer_id": transfer_id,
+                        "index": index,
+                        "data": base64.b64encode(data).decode("ascii"),
+                        "sha256": sha256_hex(data),
+                    }
+                    for attempt in range(2):
+                        await self._send(websocket, frame)
+                        kind, ack_index, reason = await self._await_download_ack(session)
+                        if kind == "cancelled":
+                            raise _TransferCancelled()
+                        if kind == "ack" and ack_index == index:
+                            break
+                        if (
+                            kind == "error"
+                            and ack_index == index
+                            and reason == "chunk_hash_mismatch"
+                            and attempt == 0
+                        ):
+                            continue
+                        raise OSError(
+                            f"The hub rejected chunk {index}"
+                            + (f": {reason}" if reason else ".")
+                        )
+                    session.next_index += 1
+                    session.transferred_bytes += len(data)
+            self._audit(
+                audit.EVENT_TRANSFER_COMPLETED,
+                request_id = transfer_id,
+                chat_id = session.chat_id,
+                outcome = "completed",
+                detail = self._transfer_detail(
+                    path = session.relative_path,
+                    size = session.total_size,
+                    sha256 = session.total_sha256,
+                ),
+            )
+            self._drop_transfer_session(transfer_id)
+            await self._send(
+                websocket,
+                {
+                    "type": "file_complete",
+                    "transfer_id": transfer_id,
+                    "size": session.total_size,
+                    "sha256": session.total_sha256,
+                },
+            )
+        except _TransferCancelled:
+            self._audit(
+                audit.EVENT_TRANSFER_CANCELLED,
+                request_id = transfer_id,
+                chat_id = session.chat_id,
+                outcome = "cancelled",
+                detail = self._transfer_detail(
+                    path = session.relative_path,
+                    size = session.total_size,
+                    sha256 = session.total_sha256,
+                ),
+            )
+            self._drop_transfer_session(transfer_id)
+        except asyncio.CancelledError:
+            self._audit(
+                audit.EVENT_TRANSFER_CANCELLED,
+                request_id = transfer_id,
+                chat_id = session.chat_id,
+                outcome = "cancelled",
+                detail = self._transfer_detail(
+                    path = session.relative_path,
+                    size = session.total_size,
+                    sha256 = session.total_sha256,
+                )
+                + " The channel went away mid-transfer.",
+            )
+            self._drop_transfer_session(transfer_id)
+            raise
+        except Exception as exc:  # noqa: BLE001 -- a streaming failure is a rejection, not a dead channel
+            self._audit(
+                audit.EVENT_TRANSFER_FAILED,
+                request_id = transfer_id,
+                chat_id = session.chat_id,
+                outcome = "failed",
+                reason = "stream_error",
+                detail = self._transfer_detail(
+                    path = session.relative_path,
+                    size = session.total_size,
+                    sha256 = session.total_sha256,
+                )
+                + f" Failed: {exc}",
+            )
+            self._drop_transfer_session(transfer_id)
+            try:
+                await self._send(
+                    websocket,
+                    {
+                        "type": "file_reject",
+                        "transfer_id": transfer_id,
+                        "reason": "stream_error",
+                        "detail": str(exc),
+                    },
+                )
+            except Exception:
+                pass
+
+    def _handle_file_cancel(self, frame: dict) -> None:
+        """Stop one transfer: the hub asked for it, or the grant went away.
+
+        An upload keeps its partial file and manifest, so a retry resumes
+        instead of restarting; a download's streaming task notices the
+        event and stops. The id is forgotten either way.
+        """
+        transfer_id = frame.get("transfer_id")
+        if not isinstance(transfer_id, str):
+            return
+        session = self._transfer_sessions.get(transfer_id)
+        if session is None:
+            return
+        session.cancel_event.set()
+        if session.direction == "upload":
+            self._audit(
+                audit.EVENT_TRANSFER_CANCELLED,
+                request_id = transfer_id,
+                chat_id = session.chat_id,
+                outcome = "cancelled",
+                detail = self._transfer_detail(
+                    path = session.relative_path,
+                    size = session.total_size,
+                    sha256 = session.total_sha256,
+                ),
+            )
+            self._drop_transfer_session(transfer_id)
+
+    async def _handle_transfer_frame(self, websocket, frame: dict) -> None:
+        """One file frame from the hub, by type."""
+        frame_type = frame.get("type")
+        if frame_type == "file_upload_start":
+            await self._handle_file_upload_start(websocket, frame)
+        elif frame_type == "file_chunk":
+            await self._handle_upload_chunk(websocket, frame)
+        elif frame_type == "file_upload_finish":
+            await self._handle_file_upload_finish(websocket, frame)
+        elif frame_type == "file_download_start":
+            await self._handle_file_download_start(websocket, frame)
+        elif frame_type in ("file_chunk_ack", "file_chunk_error"):
+            transfer_id = frame.get("transfer_id")
+            index = frame.get("index")
+            session = (
+                self._transfer_sessions.get(transfer_id)
+                if isinstance(transfer_id, str)
+                else None
+            )
+            if session is not None and session.direction == "download":
+                if frame_type == "file_chunk_ack" and isinstance(index, int):
+                    session.ack_queue.put_nowait(("ack", int(index), ""))
+                elif frame_type == "file_chunk_error" and isinstance(index, int):
+                    session.ack_queue.put_nowait(
+                        ("error", int(index), str(frame.get("reason") or ""))
+                    )
+        elif frame_type == "file_cancel":
+            self._handle_file_cancel(frame)
+        # file_upload_ready, file_download_ready, file_complete and
+        # file_reject flow node -> hub; the node never receives them.
+
     async def _handle_frame(self, websocket, frame: dict) -> bool:
         """Handle one hub frame. Returns False when the connection must close."""
         frame_type, error = validate_frame(frame)
         if error is not None:
             await self._send(websocket, {"type": "error", "detail": error})
+            return True
+        if frame_type in FILE_FRAME_TYPES:
+            await self._handle_transfer_frame(websocket, frame)
             return True
         if frame_type == "heartbeat_ack":
             self.last_heartbeat_ack_ms = self._now_ms()
@@ -593,6 +1488,12 @@ class NodeChannel:
             # goes away, and a reconnect never resumes an old run.
             self._cancel_running()
             for task in list(self._running.values()):
+                task.cancel()
+            # Transfers stop too, but their partial files stay on disk:
+            # a retry after the reconnect resumes instead of restarting.
+            for session in list(self._transfer_sessions.values()):
+                session.cancel_event.set()
+            for task in list(self._transfer_tasks.values()):
                 task.cancel()
 
     async def run_forever(self) -> None:

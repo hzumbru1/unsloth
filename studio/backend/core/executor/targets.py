@@ -57,6 +57,8 @@ class TargetResolution:
     # same resolution as the node ceiling.
     max_runs_per_chat: int = 1
     chat_requests_per_minute: int = 30
+    # The hub's per-node cap on a single transferred file, in bytes.
+    max_transfer_bytes: int = 100 * 1024 * 1024
 
     def as_dict(self) -> dict:
         return {
@@ -72,6 +74,7 @@ class TargetResolution:
             "max_concurrent_runs": self.max_concurrent_runs,
             "max_runs_per_chat": self.max_runs_per_chat,
             "chat_requests_per_minute": self.chat_requests_per_minute,
+            "max_transfer_bytes": self.max_transfer_bytes,
         }
 
 
@@ -117,6 +120,7 @@ def resolve_executor_target(node_install_id: str, now_ms: int) -> TargetResoluti
     )
     from core.executor.tiers import (
         DEFAULT_MAX_CONCURRENT_RUNS,
+        DEFAULT_MAX_TRANSFER_BYTES,
         normalize_tier,
     )
 
@@ -136,6 +140,8 @@ def resolve_executor_target(node_install_id: str, now_ms: int) -> TargetResoluti
         or DEFAULT_MAX_RUNS_PER_CHAT,
         chat_requests_per_minute = node.get("chat_requests_per_minute")
         or DEFAULT_CHAT_REQUESTS_PER_MINUTE,
+        max_transfer_bytes = node.get("max_transfer_bytes")
+        or DEFAULT_MAX_TRANSFER_BYTES,
     )
 
 

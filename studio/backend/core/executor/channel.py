@@ -76,6 +76,25 @@ NODE_FRAME_TYPES = frozenset(
 HUB_FRAME_TYPES = frozenset(
     {"hello_ack", "heartbeat_ack", "tool_request", "tool_cancel", "error"}
 )
+# File transfer frames (see core.executor.files / transfers): the chunk
+# frame flows both ways — hub to node on upload, node to hub on download —
+# so the transfer types live in their own set and validate against the
+# union of all three.
+FILE_FRAME_TYPES = frozenset(
+    {
+        "file_upload_start",
+        "file_upload_ready",
+        "file_upload_finish",
+        "file_download_start",
+        "file_download_ready",
+        "file_chunk",
+        "file_chunk_ack",
+        "file_chunk_error",
+        "file_complete",
+        "file_reject",
+        "file_cancel",
+    }
+)
 
 # Close codes the hub uses when it refuses a channel (1008: policy violation).
 CLOSE_UNSUPPORTED_VERSION = 1008
@@ -248,9 +267,79 @@ def validate_frame(frame: object) -> tuple[str | None, str | None]:
     frame_type = frame.get("type")
     if not isinstance(frame_type, str) or not frame_type:
         return None, "Frame has no type."
-    if frame_type not in NODE_FRAME_TYPES and frame_type not in HUB_FRAME_TYPES:
+    if frame_type not in NODE_FRAME_TYPES and frame_type not in HUB_FRAME_TYPES and frame_type not in FILE_FRAME_TYPES:
         return None, f"Unknown frame type: {frame_type}."
     return frame_type, None
+
+
+def file_upload_start_frame(
+    *,
+    transfer_id: str,
+    chat_id: str,
+    path: str,
+    total_size: int,
+    total_sha256: str,
+    chunk_size: int,
+    chunk_hashes: list[str],
+    deadline_ms: int,
+    working_folder: str | None = None,
+    approved: bool = False,
+) -> dict:
+    """Offer one file to the node: the manifest travels first, so the node
+    can answer with how much of it it already has (resume) before any
+    chunk is sent. ``approved`` is the chat's explicit Allow for this
+    transfer id: under the restricted tier an upload is a write, so it
+    runs only when it is true, and the node re-checks the tier itself."""
+    return {
+        "type": "file_upload_start",
+        "transfer_id": transfer_id,
+        "chat_id": chat_id,
+        "path": path,
+        "total_size": int(total_size),
+        "total_sha256": total_sha256,
+        "chunk_size": int(chunk_size),
+        "chunk_hashes": list(chunk_hashes),
+        "deadline_ms": int(deadline_ms),
+        "working_folder": working_folder,
+        "approved": bool(approved),
+    }
+
+
+def file_download_start_frame(
+    *,
+    transfer_id: str,
+    chat_id: str,
+    path: str,
+    deadline_ms: int,
+    working_folder: str | None = None,
+    approved: bool = False,
+) -> dict:
+    """Ask the node for one file: the node answers with the manifest
+    (size, whole-file hash, chunk hashes) or a rejection."""
+    return {
+        "type": "file_download_start",
+        "transfer_id": transfer_id,
+        "chat_id": chat_id,
+        "path": path,
+        "deadline_ms": int(deadline_ms),
+        "working_folder": working_folder,
+        "approved": bool(approved),
+    }
+
+
+def file_chunk_frame(
+    *, transfer_id: str, index: int, data_b64: str, sha256: str
+) -> dict:
+    """One chunk of a file, base64 in JSON: the receiver verifies the hash
+    before accepting it, and answers ``file_chunk_ack`` or
+    ``file_chunk_error``."""
+    return {
+        "type": "file_chunk",
+        "transfer_id": transfer_id,
+        "index": int(index),
+        "data": data_b64,
+        "sha256": sha256,
+    }
 
 
 def tool_request_envelope(
@@ -309,6 +398,11 @@ class ChannelConnection:
     # not take every slot on the node. Enforced against this count at
     # dispatch time, next to the per-node ceiling above.
     active_by_chat: dict[str, int] = field(default_factory = dict, repr = False)
+    # File transfers in flight, by transfer id. A transfer holds a run
+    # slot exactly like a terminal run (see ``core.executor.transfers``):
+    # the hub's ceiling and per-chat cap count it, and the websocket loop
+    # routes its frames here through ``route_transfer_frame``.
+    transfers: dict = field(default_factory = dict, repr = False)
 
     def is_live(self, now_ms: int) -> bool:
         return heartbeat_is_live(self.last_heartbeat_ms, now_ms)

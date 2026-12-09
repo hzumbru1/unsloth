@@ -87,6 +87,44 @@ class ChatBusyError(Exception):
         self.active = active
 
 
+def acquire_run_slot(connection, resolution, chat_id: str) -> None:
+    """Claim one run slot on a node for one chat, or raise.
+
+    The per-node ceiling and the per-chat fairness cap share this check:
+    terminal dispatches and file transfers both call it, so a transfer
+    holds a slot exactly like a terminal run and is refused with the same
+    named reasons (``node_busy``, ``chat_busy``). The caller must release
+    the slot with :func:`release_run_slot`; there is no queue, matching
+    the no-queueing rule.
+    """
+    if connection.active_runs >= resolution.max_concurrent_runs:
+        raise NodeBusyError(
+            resolution.node_install_id,
+            resolution.max_concurrent_runs,
+            connection.active_runs,
+        )
+    chat_active = connection.active_by_chat.get(chat_id, 0)
+    if chat_active >= resolution.max_runs_per_chat:
+        raise ChatBusyError(
+            resolution.node_install_id,
+            chat_id,
+            resolution.max_runs_per_chat,
+            chat_active,
+        )
+    connection.active_runs += 1
+    connection.active_by_chat[chat_id] = chat_active + 1
+
+
+def release_run_slot(connection, chat_id: str) -> None:
+    """Give back a slot claimed by :func:`acquire_run_slot`."""
+    connection.active_runs = max(0, connection.active_runs - 1)
+    remaining = connection.active_by_chat.get(chat_id, 0) - 1
+    if remaining > 0:
+        connection.active_by_chat[chat_id] = remaining
+    else:
+        connection.active_by_chat.pop(chat_id, None)
+
+
 def check_hub_tier(
     resolution,
     *,
@@ -251,7 +289,11 @@ async def dispatch_tool_request(
                 detail = exc.detail,
             )
             raise
-    if connection.active_runs >= resolution.max_concurrent_runs:
+    # The per-node ceiling and the per-chat cap share one check (see
+    # acquire_run_slot): a refused dispatch never holds a slot.
+    try:
+        acquire_run_slot(connection, resolution, chat_id)
+    except NodeBusyError:
         audit.record_event(
             audit.EVENT_TOOL_REQUEST,
             node_install_id = node_install_id,
@@ -265,13 +307,8 @@ async def dispatch_tool_request(
                 f"command(s) (limit {resolution.max_concurrent_runs})."
             ),
         )
-        raise NodeBusyError(
-            node_install_id,
-            resolution.max_concurrent_runs,
-            connection.active_runs,
-        )
-    chat_active = connection.active_by_chat.get(chat_id, 0)
-    if chat_active >= resolution.max_runs_per_chat:
+        raise
+    except ChatBusyError:
         audit.record_event(
             audit.EVENT_TOOL_REQUEST,
             node_install_id = node_install_id,
@@ -281,13 +318,12 @@ async def dispatch_tool_request(
             outcome = "refused",
             reason = "chat_busy",
             detail = (
-                f"Chat {chat_id} is already running {chat_active} command(s) "
+                f"Chat {chat_id} is already running "
+                f"{connection.active_by_chat.get(chat_id, 0)} command(s) "
                 f"on this node (limit {resolution.max_runs_per_chat} per chat)."
             ),
         )
-        raise ChatBusyError(
-            node_install_id, chat_id, resolution.max_runs_per_chat, chat_active
-        )
+        raise
     # The rate check runs last, after every other gate, so a refused
     # dispatch never consumes rate budget — and a successful check counts
     # this dispatch against the chat's rolling minute.
@@ -299,6 +335,9 @@ async def dispatch_tool_request(
             _now_ms(),
         )
     except RateLimitError as exc:
+        # The slot was already claimed above; a rate refusal gives it back,
+        # so a refused dispatch never holds a slot.
+        release_run_slot(connection, chat_id)
         audit.record_event(
             audit.EVENT_TOOL_REQUEST,
             node_install_id = node_install_id,
@@ -346,10 +385,8 @@ async def dispatch_tool_request(
 
     if on_progress is not None:
         connection.progress[request_id] = _milestone_progress
-    connection.active_runs += 1
-    connection.active_by_chat[chat_id] = (
-        connection.active_by_chat.get(chat_id, 0) + 1
-    )
+    # The slot was claimed above (acquire_run_slot); it is released in the
+    # finally below, whether the request answers, times out, or fails.
     try:
         await connection.websocket.send_json(
             tool_request_envelope(
@@ -405,12 +442,7 @@ async def dispatch_tool_request(
         )
         return outcome
     finally:
-        connection.active_runs = max(0, connection.active_runs - 1)
-        remaining = connection.active_by_chat.get(chat_id, 0) - 1
-        if remaining > 0:
-            connection.active_by_chat[chat_id] = remaining
-        else:
-            connection.active_by_chat.pop(chat_id, None)
+        release_run_slot(connection, chat_id)
         connection.pending.pop(request_id, None)
         connection.progress.pop(request_id, None)
         connection.acked_request_ids.discard(request_id)
@@ -704,6 +736,8 @@ __all__ = [
     "ChatBusyError",
     "NodeBusyError",
     "TierDeniedError",
+    "acquire_run_slot",
+    "release_run_slot",
     "cancel_tool_request",
     "check_hub_tier",
     "dispatch_tool_request",
