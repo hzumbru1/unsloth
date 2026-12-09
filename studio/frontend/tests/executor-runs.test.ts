@@ -11,6 +11,7 @@ import {
   createExecutorRunsController,
   formatRunOutcome,
   isRunTerminal,
+  midRunSwitchNote,
   runStatusLabel,
   type ExecutorRun,
 } from "../src/features/chat/executor-runs.ts";
@@ -126,6 +127,25 @@ test("labels and outcomes", () => {
   assert.equal(
     formatRunOutcome(interrupted),
     "Interrupted (hub_restart)",
+  );
+});
+
+test("mid-run switch note shows only while a run is going", () => {
+  assert.equal(midRunSwitchNote([]), null);
+  assert.equal(
+    midRunSwitchNote([executorRun({ status: "completed" })]),
+    null,
+  );
+  assert.equal(
+    midRunSwitchNote([executorRun({ status: "running" })]),
+    "Changing the target now applies to the next run — a run already going stays on its node.",
+  );
+  assert.equal(
+    midRunSwitchNote([
+      executorRun({ status: "completed" }),
+      executorRun({ requestId: "req-2", status: "running" }),
+    ]),
+    "Changing the target now applies to the next run — a run already going stays on its node.",
   );
 });
 

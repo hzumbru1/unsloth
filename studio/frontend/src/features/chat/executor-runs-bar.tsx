@@ -8,6 +8,7 @@ import type { ReactElement } from "react";
 import {
   createExecutorRunsController,
   formatRunOutcome,
+  midRunSwitchNote,
   runStatusLabel,
   type ExecutorRun,
   type ExecutorRunsController,
@@ -79,6 +80,7 @@ export function ExecutorRunsView({
   state: ExecutorRunsState;
   labelForNode: (nodeInstallId: string | null) => string;
 }): ReactElement {
+  const switchNote = midRunSwitchNote(state.runs);
   return (
     <div
       data-executor-runs="true"
@@ -87,6 +89,9 @@ export function ExecutorRunsView({
       <div className="font-medium text-zinc-700 dark:text-zinc-300">
         Runs on the node:
       </div>
+      {switchNote ? (
+        <span className="text-zinc-500 dark:text-zinc-400">{switchNote}</span>
+      ) : null}
       {state.loading && state.runs.length === 0 ? (
         <span className="text-zinc-500 dark:text-zinc-400">Loading runs…</span>
       ) : null}

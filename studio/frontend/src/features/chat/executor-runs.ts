@@ -112,6 +112,16 @@ export function formatRunOutcome(run: ExecutorRun): string {
   return `${runStatusLabel(run.status)}${reason}`;
 }
 
+/**
+ * The note shown while a run is in flight: a target change now applies to
+ * the next run, never to the one already going — the running run keeps its
+ * pinned node to completion. Null when no run is running.
+ */
+export function midRunSwitchNote(runs: ExecutorRun[]): string | null {
+  if (!runs.some((run) => run.status === "running")) return null;
+  return "Changing the target now applies to the next run — a run already going stays on its node.";
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
