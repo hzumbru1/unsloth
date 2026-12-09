@@ -46,6 +46,7 @@ from core.executor.terminal import (
 )
 from core.executor.tiers import (
     DEFAULT_MAX_CONCURRENT_RUNS,
+    DEFAULT_MAX_TRANSFER_BYTES,
     DEFAULT_TIER,
     check_tier,
     classify_command_classes,
@@ -301,6 +302,7 @@ def test_node_policy_defaults_and_round_trip(tmp_studio_root):
         "default_tier": "approve",
         "tiers": {},
         "max_concurrent_runs": DEFAULT_MAX_CONCURRENT_RUNS,
+        "max_transfer_bytes": DEFAULT_MAX_TRANSFER_BYTES,
     }
     assert get_node_tier(HUB_ID) == "approve"
     assert set_node_tier(HUB_ID, "restricted") == "restricted"
@@ -702,13 +704,17 @@ def test_grant_tier_route_sets_and_advertises(tmp_studio_root, monkeypatch):
 def test_node_limits_route(tmp_studio_root):
     with _client("owner") as client:
         assert client.get("/api/executor/limits").json() == {
-            "max_concurrent_runs": DEFAULT_MAX_CONCURRENT_RUNS
+            "max_concurrent_runs": DEFAULT_MAX_CONCURRENT_RUNS,
+            "max_transfer_bytes": DEFAULT_MAX_TRANSFER_BYTES,
         }
         response = client.put(
             "/api/executor/limits", json = {"max_concurrent_runs": 1}
         )
         assert response.status_code == 200
-        assert response.json() == {"max_concurrent_runs": 1}
+        assert response.json() == {
+            "max_concurrent_runs": 1,
+            "max_transfer_bytes": DEFAULT_MAX_TRANSFER_BYTES,
+        }
         assert get_node_max_concurrent_runs() == 1
         assert client.put(
             "/api/executor/limits", json = {"max_concurrent_runs": 9}
@@ -728,6 +734,7 @@ def test_hub_node_limits_route(tmp_studio_root):
             "max_concurrent_runs": 3,
             "max_runs_per_chat": 1,
             "chat_requests_per_minute": 30,
+            "max_transfer_bytes": DEFAULT_MAX_TRANSFER_BYTES,
         }
         nodes = client.get("/api/executor/nodes")
         assert nodes.json()[0]["max_concurrent_runs"] == 3

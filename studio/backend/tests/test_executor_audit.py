@@ -623,6 +623,7 @@ def test_limits_route_sets_chat_limits_and_audits_the_change(tmp_studio_root):
             "max_concurrent_runs": 2,
             "max_runs_per_chat": 2,
             "chat_requests_per_minute": 10,
+            "max_transfer_bytes": 100 * 1024 * 1024,
         }
         # A missing field leaves that limit alone, and an unchanged call
         # writes no audit row.

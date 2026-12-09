@@ -862,6 +862,8 @@ async def upload_file_to_node(
         raise HTTPException(status_code = 400, detail = "Invalid transfer_id.")
     resolution = resolve_executor_target(install_id, _now_ms())
     if not resolution.reachable:
+        if resolution.reason == "unknown":
+            raise HTTPException(status_code = 404, detail = "Executor node not found.")
         raise HTTPException(
             status_code = 409,
             detail = f"Executor target is {resolution.reason}.",
@@ -916,6 +918,8 @@ async def download_file_from_node(
         raise HTTPException(status_code = 400, detail = "Invalid transfer_id.")
     resolution = resolve_executor_target(install_id, _now_ms())
     if not resolution.reachable:
+        if resolution.reason == "unknown":
+            raise HTTPException(status_code = 404, detail = "Executor node not found.")
         raise HTTPException(
             status_code = 409,
             detail = f"Executor target is {resolution.reason}.",
