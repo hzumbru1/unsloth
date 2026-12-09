@@ -3,18 +3,20 @@
 **Date:** 2026-11-28
 **Status:** approved for the slice-by-slice build program. Slice 1 (role and
 node identity, machine registry, per-chat target), slice 2 (authenticated
-transport) and slice 3 (terminal tool: node execution with folder checks,
-destructive approval bound to the request id, channel autostart) are
-implemented; tiers, audit, files, durable runs and the failure matrix are
-still to come. The design doc's original "not approved" line is superseded
-by the build program. Terminal execution reuses Studio's local tool runtime
-classifiers and shell selection on the node, but does NOT run inside the OS
-sandbox jail — that jail is built around a local session's project folder
-and confinement, neither of which exists on a node; the sandbox and the
-permission tiers are the next slice's work. Destructive approval travels
-bound to the request id in the `tool_request` frame itself, rather than a
-separate `confirm_response` frame: the hub classifies with the same shared
-code before dispatching, shows the existing Allow/Deny card, and the node
+transport), slice 3 (terminal tool: node execution with folder checks,
+destructive approval bound to the request id, channel autostart) and slice 4
+(permission tiers, node jail, per-node run ceiling) are implemented; audit,
+files, durable runs and the failure matrix are still to come. The design
+doc's original "not approved" line is superseded by the build program.
+Terminal execution reuses Studio's local tool runtime classifiers and shell
+selection on the node, and runs inside the node jail (a static confinement
+scan plus a scrubbed child environment — see "Node jail" below), not the
+kernel OS sandbox: that sandbox is built around a local session's project
+folder and its grant model refuses the home folder, which is the node's
+default working folder. Destructive approval travels bound to the request
+id in the `tool_request` frame itself, rather than a separate
+`confirm_response` frame: the hub classifies with the same shared code
+before dispatching, shows the existing Allow/Deny card, and the node
 re-classifies and enforces.
 **Builds on:** `2026-11-26-desktop-remote-pairing-design.md` (pairing, profiles,
 verified hub origins, plain-chat boundary) and the mesh node inventory.
@@ -234,6 +236,76 @@ Rules that hold in every tier:
 - The user picks the default tier per node in the node's own Settings, and can
   change a chat's effective tier downward within that ceiling.
 
+### Tiers as built (slice 4, 2026-12-08)
+
+- The tier is stored **per node grant**, not per chat: the node keeps it in
+  its own policy file (`share/executor/node_policy.json`, keyed by hub
+  install id, owner-only change via `PUT /api/executor/grants/{hub}/tier`),
+  and the hub mirrors it in the paired-node row, learning it only from the
+  node's capability advertisement (pairing, status check-in, hello). The
+  hub never invents a tier and cannot raise the ceiling.
+- **Deviation from the doc's tier model, recorded:** the doc says a chat
+  stores a requested tier, the hub sends it, and the node clamps it to the
+  ceiling. No per-chat tier exists in the build — there is no chat-level
+  tier field, picker, or storage — so the grant tier *is* the effective
+  tier on both sides. A per-chat downward tier can be layered on this
+  check later without changing the ceiling.
+- Enforcement is on both sides: the hub refuses to dispatch
+  (`tier_denied`, naming the tier and the refused command class) and the
+  node re-enforces on receipt with real path resolution. The hub's
+  outside-read check for restricted is lexical only; the node is
+  authoritative.
+- The destructive ask is enforced by the destructive gate, which keeps its
+  own reason (`destructive_denied`) in every tier; the tier check does not
+  shadow it. The tier only adds the restricted tier's outright refusal of
+  destructive commands, even with an approval. A restricted write asks via
+  the existing Allow/Deny card (`state.tool_policy` treats a restricted
+  write as needing confirmation); without the approval the node refuses.
+- Command classes (network, install, privilege escalation, write) are
+  decided by a static scan of the command text. That is a policy screen,
+  not a proof: a shell can smuggle a call past a static scan (a `python
+  -c` that builds a URL at runtime, for instance). The jail below is the
+  filesystem backstop for writes and redirections.
+
+### Node jail (built, slice 4)
+
+The jail confines a terminal run to the chat's working folder by a static
+scan plus a scrubbed child environment, in `core/executor/terminal.py`
+(`check_command_confined`, `sanitized_node_env`, enforced in
+`run_terminal` and re-checked on the node before the run starts):
+
+- Writes, redirections, `cd` targets and path-valued environment
+  assignments pointing outside the working folder are refused before
+  execution, with symlinks in the target's path resolved first.
+- Dangerous environment variables (`LD_PRELOAD`, `LD_LIBRARY_PATH`,
+  `DYLD_*`, `PYTHONPATH`, `BASH_ENV`, and the like) are refused as
+  assignments in the command and stripped from the inherited environment;
+  `HOME` and the temp directories are pointed inside the working folder.
+- An unparseable command is refused rather than run.
+
+What it does **not** confine, stated plainly: it is not a kernel sandbox.
+A command that builds a path at runtime (`python -c` opening a path
+assembled from pieces, `$(...)` expansions) can still reach outside the
+folder, and reads of system paths are allowed because the shell needs them
+to run. The restricted tier refuses reads outside the folder at the policy
+layer; the jail does not try to. The local kernel confinement
+(`os_sandbox` bwrap/sandbox-exec launch) is not wired in: its grant model
+refuses the home folder — the node's default working folder — and it is
+built around a local session's project folder, not a node's. Wiring it is
+future work, not a claim made here.
+
+### Per-node run ceiling (built, slice 4)
+
+- Default **2 concurrent terminal runs per node**. The hub enforces its
+  copy at dispatch (`NodeBusyError`: a visible "already running N
+  commands (limit N)" error, no queueing, no fallback); the node enforces
+  its own copy on receipt (`node_busy` rejection).
+- Two separate owner-set knobs, deliberately: the hub's per-node limit
+  (`PUT /api/executor/nodes/{id}/limits`, 1–8) bounds dispatch from that
+  hub, and the node's own limit (`PUT /api/executor/limits`, 1–8, shown
+  in the this-machine panel) is the machine's hard ceiling. A change
+  applies to the next request, never to a running one.
+
 ### Security model
 
 Threats and the answer:
@@ -393,7 +465,9 @@ sequence-numbered event: `message.added`, `run.started`, `run.delta`,
 4. **Terminal tool on a node** — executes on the node, streams output, enforces
    folders and the destructive confirmation; audit rows.
 5. **Tiers** — the three-tier policy engine on the node, the default setting, and
-   the confirmation surface on any client.
+   the confirmation surface on any client. Implemented in slice 4 (2026-12-08):
+   per-grant tiers, the node jail, and the per-node run ceiling; the audit rows
+   in item 4 are still to come.
 6. **Durable runs** — reattach, replay, notify on completion, interrupted-run
    handling after a hub restart.
 7. **Files between machines** — chunked transfer with hashes, resume, caps,
@@ -496,5 +570,5 @@ which Full access gives up by definition.
 
 ## Approval
 
-Approved for the slice-by-slice build program (2026-12-08). Slices 1 and 2
+Approved for the slice-by-slice build program (2026-12-08). Slices 1–4
 are implemented; the remaining slices follow the same program.

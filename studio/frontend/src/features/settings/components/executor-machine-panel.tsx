@@ -11,11 +11,54 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
 export type ExecutorRole = "main" | "node";
 
+export type ExecutorTier = "restricted" | "approve" | "full";
+
+export const EXECUTOR_TIERS: readonly {
+  value: ExecutorTier;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: "restricted",
+    label: "Restricted",
+    description:
+      "Reads and commands inside the working folder only. No network, no installs, no privilege escalation, nothing destructive; each write asks first.",
+  },
+  {
+    value: "approve",
+    label: "Approve for me",
+    description:
+      "Runs routine commands. Installs, privilege escalation and destructive commands ask first.",
+  },
+  {
+    value: "full",
+    label: "Full access",
+    description:
+      "Runs everything without asking, except destructive commands, which always ask first.",
+  },
+];
+
+/** The label for a stored tier; unknown or missing tiers read as the default. */
+export function executorTierLabel(tier: string | null | undefined): string {
+  const found = EXECUTOR_TIERS.find((candidate) => candidate.value === tier);
+  return found ? found.label : "Approve for me";
+}
+
+export function isExecutorTier(value: unknown): value is ExecutorTier {
+  return (
+    value === "restricted" || value === "approve" || value === "full"
+  );
+}
+
 export interface ExecutorNode {
   node_install_id: string;
   display_name: string;
   paired_at: number;
   revoked_at: number | null;
+  /** The tier the node advertises for its grant; the node's own ceiling. */
+  tier?: string | null;
+  /** The hub's ceiling on simultaneous runs dispatched to this node. */
+  max_concurrent_runs?: number;
 }
 
 export interface ExecutorGrant {
@@ -23,6 +66,8 @@ export interface ExecutorGrant {
   base_url: string;
   paired_at: number;
   revoked_at: number | null;
+  /** The tier this node enforces for this hub's grant. */
+  tier?: string | null;
 }
 
 export interface ExecutorPairingCode {
@@ -36,6 +81,8 @@ export interface ExecutorMachineState {
   pairingCode: ExecutorPairingCode | null;
   nodes: ExecutorNode[];
   grants: ExecutorGrant[];
+  /** This node's own ceiling on simultaneous terminal runs, when known. */
+  nodeLimit: number | null;
 }
 
 export interface ExecutorMachineControllerDeps {
@@ -53,6 +100,10 @@ export interface ExecutorMachineController {
   revokeNode: (installId: string) => Promise<void>;
   pairWithHub: (input: { baseUrl: string; code: string }) => Promise<void>;
   revokeGrant: (hubInstallId: string) => Promise<void>;
+  /** Change the tier this node enforces for one hub's grant. */
+  setGrantTier: (hubInstallId: string, tier: ExecutorTier) => Promise<void>;
+  /** Change this node's own ceiling on simultaneous terminal runs. */
+  setNodeLimit: (maxConcurrentRuns: number) => Promise<void>;
 }
 
 export const LOCAL_MODE_NOTICE =
@@ -73,6 +124,7 @@ export function emptyExecutorMachineState(): ExecutorMachineState {
     pairingCode: null,
     nodes: [],
     grants: [],
+    nodeLimit: null,
   };
 }
 
@@ -83,6 +135,7 @@ function copyState(state: ExecutorMachineState): ExecutorMachineState {
     pairingCode: state.pairingCode ? { ...state.pairingCode } : null,
     nodes: state.nodes.map((node) => ({ ...node })),
     grants: state.grants.map((grant) => ({ ...grant })),
+    nodeLimit: state.nodeLimit,
   };
 }
 
@@ -154,6 +207,15 @@ export function createExecutorMachineController(
     state = { ...state, grants: await readJson<ExecutorGrant[]>(response) };
   }
 
+  async function refreshNodeLimit(): Promise<void> {
+    const response = await deps.fetch("/api/executor/limits");
+    if (!response.ok) throw actionFailure("Loading the run limit", response.status);
+    const { max_concurrent_runs } = await readJson<{
+      max_concurrent_runs: number;
+    }>(response);
+    state = { ...state, nodeLimit: max_concurrent_runs };
+  }
+
   async function load(): Promise<void> {
     // A remote target serves another machine's UI; never ask it about this machine.
     if (targetIsRemote()) return;
@@ -175,7 +237,10 @@ export function createExecutorMachineController(
 
     state = { ...state, role, installIdPrefix };
     if (role === "main") await refreshNodes();
-    else await refreshGrants();
+    else {
+      await refreshGrants();
+      await refreshNodeLimit();
+    }
   }
 
   async function setRole(role: ExecutorRole): Promise<void> {
@@ -253,6 +318,46 @@ export function createExecutorMachineController(
     };
   }
 
+  async function setGrantTier(
+    hubInstallId: string,
+    tier: ExecutorTier,
+  ): Promise<void> {
+    if (targetIsRemote()) return;
+    if (!isExecutorTier(tier)) throw new Error("Unknown permission tier.");
+    const response = await deps.fetch(
+      `/api/executor/grants/${encodeURIComponent(hubInstallId)}/tier`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tier }),
+      },
+    );
+    if (!response.ok) throw actionFailure("Saving the permission tier", response.status);
+    const saved = await readJson<{ tier: string }>(response);
+    if (!isExecutorTier(saved.tier)) throw new Error("The backend returned an unknown tier.");
+    state = {
+      ...state,
+      grants: state.grants.map((grant) =>
+        grant.hub_install_id === hubInstallId ? { ...grant, tier: saved.tier } : grant,
+      ),
+    };
+  }
+
+  async function setNodeLimit(maxConcurrentRuns: number): Promise<void> {
+    if (targetIsRemote()) return;
+    if (!Number.isInteger(maxConcurrentRuns) || maxConcurrentRuns < 1 || maxConcurrentRuns > 8) {
+      throw new Error("The run limit must be a whole number between 1 and 8.");
+    }
+    const response = await deps.fetch("/api/executor/limits", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ max_concurrent_runs: maxConcurrentRuns }),
+    });
+    if (!response.ok) throw actionFailure("Saving the run limit", response.status);
+    const saved = await readJson<{ max_concurrent_runs: number }>(response);
+    state = { ...state, nodeLimit: saved.max_concurrent_runs };
+  }
+
   return {
     getState,
     load,
@@ -261,6 +366,8 @@ export function createExecutorMachineController(
     revokeNode,
     pairWithHub,
     revokeGrant,
+    setGrantTier,
+    setNodeLimit,
   };
 }
 
@@ -289,6 +396,7 @@ interface ExecutorMachinePanelViewProps {
   error: string | null;
   hubUrl: string;
   code: string;
+  nodeLimitDraft: string;
   onRoleChange: (role: ExecutorRole) => void;
   onGenerateCode: () => void;
   onRevokeNode: (installId: string) => void;
@@ -296,6 +404,9 @@ interface ExecutorMachinePanelViewProps {
   onCodeChange: (value: string) => void;
   onPair: () => void;
   onRevokeGrant: (hubInstallId: string) => void;
+  onGrantTierChange: (hubInstallId: string, tier: ExecutorTier) => void;
+  onNodeLimitChange: (value: string) => void;
+  onSaveNodeLimit: () => void;
 }
 
 export function ExecutorMachinePanelView({
@@ -305,6 +416,7 @@ export function ExecutorMachinePanelView({
   error,
   hubUrl,
   code,
+  nodeLimitDraft,
   onRoleChange,
   onGenerateCode,
   onRevokeNode,
@@ -312,6 +424,9 @@ export function ExecutorMachinePanelView({
   onCodeChange,
   onPair,
   onRevokeGrant,
+  onGrantTierChange,
+  onNodeLimitChange,
+  onSaveNodeLimit,
 }: ExecutorMachinePanelViewProps) {
   return (
     <section className="flex flex-col gap-3 py-3" data-settings-section="executor-machine">
@@ -421,6 +536,12 @@ export function ExecutorMachinePanelView({
                           <span className="truncate font-mono text-xs text-muted-foreground">
                             {installIdLabel(node.node_install_id)}
                           </span>
+                          <span className="text-xs text-muted-foreground">
+                            Tier: {executorTierLabel(node.tier)}
+                            {typeof node.max_concurrent_runs === "number"
+                              ? ` · At most ${node.max_concurrent_runs} concurrent run${node.max_concurrent_runs === 1 ? "" : "s"}`
+                              : ""}
+                          </span>
                         </div>
                         {node.revoked_at !== null ? (
                           <span className="text-xs text-muted-foreground">Revoked</span>
@@ -474,6 +595,29 @@ export function ExecutorMachinePanelView({
               </div>
 
               <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="executor-node-limit">Concurrent runs on this machine</Label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id="executor-node-limit"
+                      type="number"
+                      min={1}
+                      max={8}
+                      value={nodeLimitDraft}
+                      onChange={(event) => onNodeLimitChange(event.target.value)}
+                    />
+                    <Button variant="muted" size="sm" onClick={onSaveNodeLimit} disabled={busy}>
+                      Save limit
+                    </Button>
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    At most this many terminal runs at once on this machine. A further
+                    request waits with a visible error instead of queueing.
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
                 <h3 className="text-sm font-medium text-foreground">Paired hubs</h3>
                 {state.grants.length > 0 ? (
                   <ul className="flex flex-col gap-2">
@@ -493,14 +637,34 @@ export function ExecutorMachinePanelView({
                         {grant.revoked_at !== null ? (
                           <span className="text-xs text-muted-foreground">Revoked</span>
                         ) : (
-                          <Button
-                            variant="muted"
-                            size="sm"
-                            onClick={() => onRevokeGrant(grant.hub_install_id)}
-                            disabled={busy}
-                          >
-                            Revoke
-                          </Button>
+                          <>
+                            <label className="flex flex-col gap-1 text-xs text-muted-foreground">
+                              Permission tier
+                              <select
+                                aria-label={`Permission tier for ${grant.base_url}`}
+                                value={isExecutorTier(grant.tier) ? grant.tier : "approve"}
+                                disabled={busy}
+                                onChange={(event) => {
+                                  const tier = event.target.value;
+                                  if (isExecutorTier(tier)) onGrantTierChange(grant.hub_install_id, tier);
+                                }}
+                              >
+                                {EXECUTOR_TIERS.map((tier) => (
+                                  <option key={tier.value} value={tier.value}>
+                                    {tier.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <Button
+                              variant="muted"
+                              size="sm"
+                              onClick={() => onRevokeGrant(grant.hub_install_id)}
+                              disabled={busy}
+                            >
+                              Revoke
+                            </Button>
+                          </>
                         )}
                       </li>
                     ))}
@@ -537,6 +701,7 @@ export function ExecutorMachinePanel({
   const [error, setError] = useState<string | null>(null);
   const [hubUrl, setHubUrl] = useState("");
   const [code, setCode] = useState("");
+  const [nodeLimitDraft, setNodeLimitDraft] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -544,7 +709,11 @@ export function ExecutorMachinePanel({
       setBusy(true);
       try {
         await active.load();
-        if (!cancelled) setState(active.getState());
+        if (!cancelled) {
+          const loaded = active.getState();
+          setState(loaded);
+          setNodeLimitDraft(loaded.nodeLimit === null ? "" : String(loaded.nodeLimit));
+        }
       } catch (cause) {
         if (!cancelled) {
           setError(cause instanceof Error ? cause.message : String(cause));
@@ -565,7 +734,9 @@ export function ExecutorMachinePanel({
         setError(null);
         try {
           await action();
-          setState(active.getState());
+          const next = active.getState();
+          setState(next);
+          setNodeLimitDraft(next.nodeLimit === null ? "" : String(next.nodeLimit));
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause));
         } finally {
@@ -584,6 +755,7 @@ export function ExecutorMachinePanel({
       error={error}
       hubUrl={hubUrl}
       code={code}
+      nodeLimitDraft={nodeLimitDraft}
       onRoleChange={(role) => run(() => active.setRole(role))}
       onGenerateCode={() => run(() => active.generatePairingCode())}
       onRevokeNode={(installId) => run(() => active.revokeNode(installId))}
@@ -597,6 +769,13 @@ export function ExecutorMachinePanel({
         })
       }
       onRevokeGrant={(hubInstallId) => run(() => active.revokeGrant(hubInstallId))}
+      onGrantTierChange={(hubInstallId, tier) =>
+        run(() => active.setGrantTier(hubInstallId, tier))
+      }
+      onNodeLimitChange={setNodeLimitDraft}
+      onSaveNodeLimit={() =>
+        run(() => active.setNodeLimit(Number.parseInt(nodeLimitDraft, 10)))
+      }
     />
   );
 }

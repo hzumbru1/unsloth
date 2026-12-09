@@ -26,6 +26,8 @@ type PairedNode = {
   display_name: string;
   paired_at: number;
   revoked_at: number | null;
+  tier?: string | null;
+  max_concurrent_runs?: number;
 };
 
 type PairedHub = {
@@ -33,6 +35,7 @@ type PairedHub = {
   base_url: string;
   paired_at: number;
   revoked_at: number | null;
+  tier?: string | null;
 };
 
 type State = {
@@ -41,6 +44,7 @@ type State = {
   pairingCode: { code: string; expiresAt: number } | null;
   nodes: PairedNode[];
   grants: PairedHub[];
+  nodeLimit: number | null;
 };
 
 type Deps = {
@@ -56,6 +60,8 @@ type Controller = {
   revokeNode: (installId: string) => Promise<void>;
   pairWithHub: (input: { baseUrl: string; code: string }) => Promise<void>;
   revokeGrant: (hubInstallId: string) => Promise<void>;
+  setGrantTier: (hubInstallId: string, tier: string) => Promise<void>;
+  setNodeLimit: (maxConcurrentRuns: number) => Promise<void>;
 };
 
 type PanelModule = {
@@ -191,6 +197,7 @@ function viewProps(panel: PanelModule, overrides: Record<string, unknown> = {}) 
     error: null,
     hubUrl: "",
     code: "",
+    nodeLimitDraft: "",
     onRoleChange: () => undefined,
     onGenerateCode: () => undefined,
     onRevokeNode: () => undefined,
@@ -198,6 +205,9 @@ function viewProps(panel: PanelModule, overrides: Record<string, unknown> = {}) 
     onCodeChange: () => undefined,
     onPair: () => undefined,
     onRevokeGrant: () => undefined,
+    onGrantTierChange: () => undefined,
+    onNodeLimitChange: () => undefined,
+    onSaveNodeLimit: () => undefined,
     ...overrides,
   };
 }
@@ -320,6 +330,9 @@ test("the node view submits a hub URL and code, then lists and revokes the grant
     }
     if (call.path === "/api/executor/grants" && call.method === "GET") return json([]);
     if (call.path === "/api/executor/grants" && call.method === "POST") return json(grant);
+    if (call.path === "/api/executor/limits" && call.method === "GET") {
+      return json({ max_concurrent_runs: 2 });
+    }
     if (
       call.path === `/api/executor/grants/${grant.hub_install_id}` &&
       call.method === "DELETE"
@@ -497,6 +510,95 @@ test("the panel unsubscribes from target changes on unmount", () => {
   panel.subscriptions[0]?.();
   assert.equal(panel.unsubscribeCalls.count, 1);
   assert.equal(panel.listeners.size, 0);
+});
+
+test("the node view changes a grant's tier and limit, and the main view shows a node's tier", async () => {
+  const panel = loadPanel();
+  const node: PairedNode = {
+    node_install_id: installId("b"),
+    display_name: "Workshop laptop",
+    paired_at: 1,
+    revoked_at: null,
+    tier: "restricted",
+    max_concurrent_runs: 1,
+  };
+  const grant: PairedHub = {
+    hub_install_id: installId("c"),
+    base_url: "https://hub.example.com",
+    paired_at: 2,
+    revoked_at: null,
+    tier: "approve",
+  };
+  let storedTier = "approve";
+  let storedLimit = 2;
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/role") return json({ role: "node" });
+    if (call.path === "/api/executor/identity") {
+      return json({ install_id: installId("a"), public_key: "public", role: "node" });
+    }
+    if (call.path === "/api/executor/grants" && call.method === "GET") {
+      return json([{ ...grant, tier: storedTier }]);
+    }
+    if (call.path === "/api/executor/limits" && call.method === "GET") {
+      return json({ max_concurrent_runs: storedLimit });
+    }
+    if (
+      call.path === `/api/executor/grants/${grant.hub_install_id}/tier` &&
+      call.method === "PUT"
+    ) {
+      storedTier = (call.body as { tier: string }).tier;
+      return json({ hub_install_id: grant.hub_install_id, tier: storedTier });
+    }
+    if (call.path === "/api/executor/limits" && call.method === "PUT") {
+      storedLimit = (call.body as { max_concurrent_runs: number }).max_concurrent_runs;
+      return json({ max_concurrent_runs: storedLimit });
+    }
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = controllerFor(panel, wire.fetch);
+
+  await controller.load();
+  assert.equal(controller.getState().grants[0]?.tier, "approve");
+  assert.equal(controller.getState().nodeLimit, 2);
+
+  await controller.setGrantTier(grant.hub_install_id, "restricted");
+  assert.equal(controller.getState().grants[0]?.tier, "restricted");
+  const tierPut = wire.calls.find((call) => call.path.endsWith("/tier"));
+  assert.deepEqual(tierPut?.body, { tier: "restricted" });
+
+  await controller.setNodeLimit(1);
+  assert.equal(controller.getState().nodeLimit, 1);
+  const limitPut = wire.calls.find(
+    (call) => call.path === "/api/executor/limits" && call.method === "PUT",
+  );
+  assert.deepEqual(limitPut?.body, { max_concurrent_runs: 1 });
+  await assert.rejects(controller.setNodeLimit(0), /between 1 and 8/);
+  await assert.rejects(controller.setNodeLimit(9), /between 1 and 8/);
+
+  const nodeHtml = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state: controller.getState(),
+        nodeLimitDraft: "1",
+      }),
+    ),
+  );
+  assert.match(nodeHtml, /Permission tier for https:\/\/hub\.example\.com/);
+  assert.match(nodeHtml, /Restricted/);
+  assert.match(nodeHtml, /Concurrent runs on this machine/);
+
+  const mainHtml = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state: { ...panel.emptyExecutorMachineState(), role: "main", nodes: [node] },
+      }),
+    ),
+  );
+  assert.match(mainHtml, /Workshop laptop/);
+  assert.match(mainHtml, /Tier: Restricted/);
+  assert.match(mainHtml, /At most 1 concurrent run/);
 });
 
 test("the Remote and LAN tab mounts the executor machine panel", () => {
