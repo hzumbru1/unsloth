@@ -106,7 +106,7 @@ export function ExecutorFrame({
           <img
             src={frameDataUrl(frame)}
             alt={`The screen of ${nodeLabel}`}
-            className="max-h-96 w-full rounded-md border border-zinc-500/30 object-contain bg-black/5"
+            className="max-h-96 w-full rounded-md border border-zinc-500/30 object-contain bg-zinc-500/5"
           />
           <figcaption className="text-zinc-500 dark:text-zinc-400">
             {formatFrameCaption(frame)}
