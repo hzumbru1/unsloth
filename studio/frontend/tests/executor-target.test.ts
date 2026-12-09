@@ -125,7 +125,11 @@ test("switching targets PATCHes the thread and keeps the new target", async () =
           executor: null,
         }),
         "PATCH /api/chat/threads/thread-1": (call) =>
-          jsonResponse(200, { id: "thread-1", executor: call.body.executor }),
+          jsonResponse(200, {
+            id: "thread-1",
+            executor: (call.body as { executor?: string | null } | null)
+              ?.executor,
+          }),
       },
       calls,
     ),
