@@ -16,13 +16,14 @@ only then registers the connection. Heartbeats keep the node fresh; the
 
 Frame types:
   node -> hub: ``hello``, ``heartbeat``, ``capabilities``, ``tool_ack``,
-    ``tool_reject``
+    ``tool_reject``, ``tool_progress``, ``tool_result``
   hub -> node: ``hello_ack``, ``heartbeat_ack``, ``tool_request``,
     ``tool_cancel``, ``error``
 
-A node that cannot run a tool yet answers ``tool_reject`` with a reason; the
-terminal slice turns rejections for real tools into ``tool_result`` frames.
-Nothing here executes anything.
+A node that cannot run a tool answers ``tool_reject`` with a reason; a node
+that runs one streams ``tool_progress`` chunks while it runs and answers
+terminally with ``tool_result``. The terminal slice is what turns a request
+into a run; nothing here executes anything.
 """
 
 from __future__ import annotations
@@ -62,7 +63,15 @@ NONCE_TTL_MS = MAX_STATUS_SKEW_MS
 TOOL_ACK_TIMEOUT_S = 10.0
 
 NODE_FRAME_TYPES = frozenset(
-    {"hello", "heartbeat", "capabilities", "tool_ack", "tool_reject"}
+    {
+        "hello",
+        "heartbeat",
+        "capabilities",
+        "tool_ack",
+        "tool_reject",
+        "tool_progress",
+        "tool_result",
+    }
 )
 HUB_FRAME_TYPES = frozenset(
     {"hello_ack", "heartbeat_ack", "tool_request", "tool_cancel", "error"}
@@ -252,9 +261,15 @@ def tool_request_envelope(
     args: dict | None = None,
     deadline_ms: int,
     working_folder: str | None = None,
+    approved: bool = False,
 ) -> dict:
-    """One tool call, hub to node. Execution itself lands in the next slice;
-    this slice carries the request and the node's ack/reject."""
+    """One tool call, hub to node.
+
+    ``approved`` carries the chat's explicit Allow for this request id:
+    a destructive call runs only when it is true, and the node re-checks
+    destructiveness itself rather than trusting the hub's word for it.
+    A repeated request id is acknowledged but not re-processed.
+    """
     return {
         "type": "tool_request",
         "request_id": request_id,
@@ -263,6 +278,7 @@ def tool_request_envelope(
         "args": args or {},
         "deadline_ms": int(deadline_ms),
         "working_folder": working_folder,
+        "approved": bool(approved),
     }
 
 
@@ -279,6 +295,12 @@ class ChannelConnection:
     websocket: object = field(default = None, repr = False)
     pending: dict[str, asyncio.Future] = field(default_factory = dict, repr = False)
     acked_request_ids: set[str] = field(default_factory = set, repr = False)
+    # Live output callbacks per in-flight request id; a ``tool_progress``
+    # frame for an id with no callback is dropped, never queued.
+    progress: dict = field(default_factory = dict, repr = False)
+    # The event loop the channel was registered on; the synchronous dispatch
+    # wrapper drives its coroutine on this loop from a tool worker thread.
+    loop: object = field(default = None, repr = False)
 
     def is_live(self, now_ms: int) -> bool:
         return heartbeat_is_live(self.last_heartbeat_ms, now_ms)

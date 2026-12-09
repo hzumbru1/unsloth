@@ -17,7 +17,6 @@ import binascii
 import re
 import socket
 import time
-import uuid
 from typing import Literal
 
 import httpx
@@ -30,14 +29,18 @@ from core.executor import grants_db
 from core.executor.capabilities import EXECUTOR_PROTOCOL_VERSION, node_capabilities
 from core.executor.channel import (
     HEARTBEAT_TIMEOUT_S,
-    TOOL_ACK_TIMEOUT_S,
     ChannelConnection,
     check_hello,
     registry,
-    tool_request_envelope,
     validate_frame,
 )
-from core.executor.node_channel import channel_task_running, start_node_channel
+from core.executor.dispatch import dispatch_tool_request
+from core.executor.node_channel import (
+    channel_task_running,
+    ensure_node_channels_started,
+    start_node_channel,
+    stop_node_channel,
+)
 from core.executor.hub_verify import (
     HubIdentity,
     InvalidHubUrl,
@@ -132,6 +135,9 @@ class ToolRequestPayload(BaseModel):
     args: dict | None = None
     deadline_ms: int
     working_folder: str | None = Field(default = None, max_length = 4096)
+    # The chat's explicit Allow for this request: a destructive call runs
+    # only when it is true, and the node re-checks destructiveness itself.
+    approved: bool = False
 
 
 class ChannelStartPayload(BaseModel):
@@ -319,7 +325,7 @@ def read_enabled(_current_subject: str = Depends(get_current_subject)):
 
 
 @router.put("/enabled", response_model = EnabledResponse)
-def update_enabled(
+async def update_enabled(
     payload: EnabledPayload,
     _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
@@ -328,12 +334,21 @@ def update_enabled(
 
     Turning the switch on or off checks the machine in with its paired hubs, so
     the hub's record of the node stays fresh; a hub that cannot be reached does
-    not block the local change.
+    not block the local change. Turning it on also starts the node channels to
+    its paired hubs, and turning it off stops them (killing any in-flight
+    runs); the channel no longer needs the manual ``POST /channel/start``.
     """
     try:
         enabled = set_executor_enabled(payload.enabled)
     except ValueError as exc:
         raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    if enabled:
+        ensure_node_channels_started()
+    else:
+        from core.executor.node_channel import _channel_tasks
+
+        for hub_install_id in list(_channel_tasks):
+            stop_node_channel(hub_install_id)
     try:
         identity = node_identity()
     except RuntimeError:
@@ -521,55 +536,6 @@ def check_target(
     return resolution
 
 
-async def dispatch_tool_request(
-    node_install_id: str,
-    *,
-    chat_id: str,
-    tool: str,
-    args: dict | None = None,
-    deadline_ms: int,
-    working_folder: str | None = None,
-) -> dict:
-    """Send one tool request over a node's live channel and await its answer.
-
-    The target is resolved first (unknown/revoked/disabled/stale fail here,
-    before anything is sent), then the channel must be connected — an
-    unreachable node fails visibly with no fallback to another machine or to
-    local execution. The returned dict is the node's terminal answer
-    (``tool_reject`` in this slice: nothing runs on a node yet) or raises
-    ``TimeoutError`` when the node never answers.
-    """
-    from core.executor.targets import TargetUnavailableError
-
-    resolution = resolve_executor_target(node_install_id, _now_ms())
-    if not resolution.reachable:
-        raise TargetUnavailableError(resolution.reason or "unknown", node_install_id)
-    connection = registry.get(node_install_id)
-    if connection is None or connection.websocket is None:
-        raise TargetUnavailableError("unreachable", node_install_id)
-    if int(deadline_ms) < _now_ms():
-        raise ValueError("The tool request deadline has already passed.")
-    request_id = uuid.uuid4().hex
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-    connection.pending[request_id] = future
-    try:
-        await connection.websocket.send_json(
-            tool_request_envelope(
-                request_id = request_id,
-                chat_id = chat_id,
-                tool = tool,
-                args = args,
-                deadline_ms = deadline_ms,
-                working_folder = working_folder,
-            )
-        )
-        return await asyncio.wait_for(future, timeout = TOOL_ACK_TIMEOUT_S)
-    finally:
-        connection.pending.pop(request_id, None)
-        connection.acked_request_ids.discard(request_id)
-
-
 @router.post("/nodes/{install_id}/tool-request")
 async def send_tool_request(
     install_id: str,
@@ -579,9 +545,11 @@ async def send_tool_request(
 ):
     """Dispatch one tool request to a connected node and return its answer.
 
-    Owner-only. This is the seam the terminal slice will call from the chat
-    generation path; it is an endpoint now so the channel is testable
-    end to end. In this slice the node always rejects: nothing runs yet.
+    Owner-only. The dispatch lives in ``core.executor.dispatch`` so the chat
+    tool loops can call it too; this endpoint is the manual seam for it.
+    A terminal request runs on the node and streams back as a ``tool_result``;
+    a refusal (bad folder, blocked or unapproved destructive command) comes
+    back as a ``tool_reject`` with its reason, never as a local run.
     """
     from core.executor.targets import TargetUnavailableError
 
@@ -595,6 +563,7 @@ async def send_tool_request(
             args = payload.args,
             deadline_ms = payload.deadline_ms,
             working_folder = payload.working_folder,
+            approved = payload.approved,
         )
     except TargetUnavailableError as exc:
         if exc.reason == "unknown":
@@ -627,7 +596,9 @@ async def start_channel(
 
     The node dials outbound; nothing here opens an inbound port. When no hub
     is named, the earliest unrevoked paired hub is used. Starting twice
-    reports the channel as already running.
+    reports the channel as already running. This endpoint is now a manual
+    fallback: app startup, the executor switch, and a new pairing all start
+    the channels on their own.
     """
     from core.executor.node_channel import _channel_tasks
 
@@ -745,6 +716,9 @@ async def executor_channel(websocket: WebSocket):
         connected_at_ms = now,
         last_heartbeat_ms = now,
         websocket = websocket,
+        # The loop the channel lives on: the synchronous dispatch wrapper
+        # drives its coroutine here from a tool worker thread.
+        loop = asyncio.get_running_loop(),
     )
     registry.register(connection)
     grants_db.touch_node_last_seen(node["node_install_id"], now)
@@ -809,10 +783,44 @@ async def executor_channel(websocket: WebSocket):
                 await websocket.send_json({"type": "heartbeat_ack"})
             elif frame_type == "tool_ack":
                 # Receipt only: the dispatch waits for the terminal answer
-                # (tool_reject in this slice, tool_result once execution lands).
+                # (tool_result, or tool_reject when the node refuses).
                 request_id = frame.get("request_id")
                 if isinstance(request_id, str):
                     connection.acked_request_ids.add(request_id)
+            elif frame_type == "tool_progress":
+                # Live output: streamed to the dispatch's progress callback,
+                # which feeds the chat's tool_output events.
+                request_id = frame.get("request_id")
+                callback = (
+                    connection.progress.get(request_id)
+                    if isinstance(request_id, str)
+                    else None
+                )
+                text = frame.get("text")
+                if callback is not None and isinstance(text, str) and text:
+                    callback(text)
+            elif frame_type == "tool_result":
+                request_id = frame.get("request_id")
+                future = (
+                    connection.pending.get(request_id)
+                    if isinstance(request_id, str)
+                    else None
+                )
+                if future is not None and not future.done():
+                    future.set_result(
+                        {
+                            "status": frame.get("status") or "ok",
+                            "request_id": request_id,
+                            "exit_code": frame.get("exit_code"),
+                            "output": frame.get("output") or "",
+                            "duration_ms": frame.get("duration_ms"),
+                            "truncated": bool(frame.get("truncated")),
+                            "timed_out": bool(frame.get("timed_out")),
+                            "cancelled": bool(frame.get("cancelled")),
+                            "acknowledged": isinstance(request_id, str)
+                            and request_id in connection.acked_request_ids,
+                        }
+                    )
             elif frame_type == "tool_reject":
                 request_id = frame.get("request_id")
                 future = (
@@ -826,6 +834,7 @@ async def executor_channel(websocket: WebSocket):
                             "status": "rejected",
                             "request_id": request_id,
                             "reason": frame.get("reason"),
+                            "detail": frame.get("detail") or "",
                             "acknowledged": isinstance(request_id, str)
                             and request_id in connection.acked_request_ids,
                         }
@@ -883,6 +892,9 @@ def create_grant(
         )
     except grants_db.KeyConflictError as exc:
         raise HTTPException(status_code = 409, detail = str(exc)) from exc
+    # A new grant starts the node channel to this hub on its own; the
+    # manual POST /channel/start is only a fallback.
+    ensure_node_channels_started()
     return {
         "hub_install_id": paired.install_id,
         "public_key": paired.public_key_b64,
@@ -908,6 +920,13 @@ def revoke_grant(
     _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
 ):
-    """Revoke one hub grant; a second call reports that nothing changed."""
+    """Revoke one hub grant; a second call reports that nothing changed.
 
-    return {"revoked": grants_db.revoke_paired_hub(hub_install_id, _now_ms())}
+    Revoking also stops this node's channel to that hub, killing any
+    in-flight runs on it; a revoked grant never keeps a live channel.
+    """
+
+    revoked = grants_db.revoke_paired_hub(hub_install_id, _now_ms())
+    if revoked:
+        stop_node_channel(hub_install_id)
+    return {"revoked": revoked}

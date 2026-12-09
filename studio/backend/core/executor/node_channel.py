@@ -6,10 +6,12 @@
 The node initiates everything outbound — a machine behind NAT never needs an
 inbound port. On connect it sends a signed ``hello`` (the first production
 caller of ``NodeIdentity.sign()``), then heartbeats every 30 s and answers
-tool requests. No tool runs on a node yet: every ``tool_request`` is
-acknowledged and then rejected with ``not_implemented``, visibly, so the hub
-never mistakes this slice for execution. The terminal slice replaces that
-rejection with a real run.
+tool requests. A ``terminal`` tool request runs in Studio's terminal
+runtime on this machine (see ``core/executor/terminal.py``): the working
+folder is resolved against this node's allowed roots, blocked commands are
+refused, and a destructive command runs only with an approval bound to
+that request id. Output streams back as ``tool_progress`` frames and the
+run ends with ``tool_result``.
 
 ``websockets`` is imported lazily, the way the realtime-speech path does it,
 so a Studio install without it still starts; only the channel needs it.
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from urllib.parse import urlparse, urlunparse
 
@@ -31,6 +34,12 @@ from core.executor.channel import (
     validate_frame,
 )
 from core.executor.identity import node_identity
+from core.executor.terminal import (
+    FolderOutsideAllowedRoots,
+    classify_terminal_command,
+    resolve_working_folder,
+    run_terminal,
+)
 from utils.executor_enabled import get_executor_enabled
 
 # How long the node waits for the hub's hello_ack before giving up on a connect.
@@ -68,6 +77,11 @@ class NodeChannel:
         self.last_heartbeat_ack_ms: int | None = None
         self._stop = asyncio.Event()
         self._seen_request_ids: set[str] = set()
+        # In-flight terminal runs, by request id, with their cancel events.
+        # A tool_cancel, a revoked grant, or a dropped channel kills the
+        # process group through the event; nothing keeps running headless.
+        self._running: dict[str, asyncio.Task] = {}
+        self._run_cancels: dict[str, threading.Event] = {}
 
     def stop(self) -> None:
         self._stop.set()
@@ -78,11 +92,181 @@ class NodeChannel:
     async def _send(self, websocket, frame: dict) -> None:
         await websocket.send(json.dumps(frame))
 
-    async def _handle_tool_request(self, websocket, frame: dict) -> None:
-        """Acknowledge receipt, then reject: no tool runs on a node yet.
+    async def _reject(self, websocket, request_id: str, reason: str, detail: str = "") -> None:
+        frame: dict = {
+            "type": "tool_reject",
+            "request_id": request_id,
+            "reason": reason,
+        }
+        if detail:
+            frame["detail"] = detail
+        await self._send(websocket, frame)
 
-        The rejection is the honest answer for this slice. A repeated request
-        id is acknowledged but not re-processed.
+    def _cancel_running(self, request_id: str | None = None) -> None:
+        """Kill the process group of one run, or of every run when id is None.
+
+        Only the event is set: the run notices it, kills its process group,
+        and answers as a cancelled result on the still-open channel.
+        """
+        targets = (
+            [request_id]
+            if request_id is not None
+            else list(self._run_cancels)
+        )
+        for target in targets:
+            event = self._run_cancels.get(target)
+            if event is not None:
+                event.set()
+
+    async def _send_result(
+        self, websocket, request_id: str, result, started_ms: int
+    ) -> None:
+        await self._send(
+            websocket,
+            {
+                "type": "tool_result",
+                "request_id": request_id,
+                "status": result.status,
+                "exit_code": result.exit_code,
+                "output": result.output,
+                "duration_ms": result.duration_ms,
+                "truncated": result.truncated,
+                "timed_out": result.timed_out,
+                "cancelled": result.cancelled,
+            },
+        )
+
+    async def _run_tool_request(
+        self,
+        websocket,
+        *,
+        request_id: str,
+        command: str,
+        deadline_ms: int,
+        working_folder,
+        cancel_event: threading.Event,
+    ) -> None:
+        """Run one accepted terminal request and answer with tool_result.
+
+        Output streams as tool_progress frames while the command runs. The
+        run ends terminally: a result for a finished command, a rejection
+        only when the run itself could not start. A cancel kills the
+        process group and answers as a cancelled result, not a rejection.
+        A channel that drops mid-run cancels this task; the process group
+        is killed through the event and no answer is attempted on the dead
+        socket.
+        """
+        loop = asyncio.get_running_loop()
+        started_ms = self._now_ms()
+        try:
+            progress_queue: asyncio.Queue[str] = asyncio.Queue()
+
+            def _on_output(text: str) -> None:
+                loop.call_soon_threadsafe(progress_queue.put_nowait, text)
+
+            run_task = asyncio.create_task(
+                asyncio.to_thread(
+                    run_terminal,
+                    command,
+                    working_folder,
+                    deadline_ms,
+                    on_output = _on_output,
+                    cancel_event = cancel_event,
+                )
+            )
+            result = None
+            while True:
+                done, _pending = await asyncio.wait(
+                    {run_task},
+                    timeout = 0.05,
+                )
+                while True:
+                    try:
+                        text = progress_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    try:
+                        await self._send(
+                            websocket,
+                            {
+                                "type": "tool_progress",
+                                "request_id": request_id,
+                                "text": text,
+                            },
+                        )
+                    except Exception:
+                        # A dying channel ends the run when the connection
+                        # task cancels this one; a failed progress send is
+                        # not itself a result.
+                        break
+                if done:
+                    break
+            try:
+                result = await run_task
+            except asyncio.CancelledError:
+                # A cancellation aimed at this task (the channel going away)
+                # must propagate; a cancellation of the run itself arrives
+                # through the event and returns a result instead.
+                current = asyncio.current_task()
+                cancelling = getattr(current, "cancelling", None)
+                if cancelling is None or cancelling():
+                    raise
+                result = None
+            if result is not None:
+                await self._send_result(websocket, request_id, result, started_ms)
+            else:
+                # The run task went away without a result; the hub reports
+                # the outcome as a cancellation rather than hanging.
+                await self._send(
+                    websocket,
+                    {
+                        "type": "tool_result",
+                        "request_id": request_id,
+                        "status": "error",
+                        "exit_code": None,
+                        "output": "",
+                        "duration_ms": self._now_ms() - started_ms,
+                        "truncated": False,
+                        "timed_out": False,
+                        "cancelled": True,
+                    },
+                )
+        except asyncio.CancelledError:
+            # The channel is going away: kill the process group and do not
+            # try to answer on a dead socket.
+            cancel_event.set()
+            raise
+        except Exception as exc:  # noqa: BLE001 -- a run failure is a result, not a dead channel
+            try:
+                await self._send(
+                    websocket,
+                    {
+                        "type": "tool_result",
+                        "request_id": request_id,
+                        "status": "error",
+                        "exit_code": None,
+                        "output": f"Execution error: {exc}",
+                        "duration_ms": self._now_ms() - started_ms,
+                        "truncated": False,
+                        "timed_out": False,
+                        "cancelled": False,
+                    },
+                )
+            except Exception:
+                pass
+        finally:
+            self._running.pop(request_id, None)
+            self._run_cancels.pop(request_id, None)
+
+    async def _handle_tool_request(self, websocket, frame: dict) -> None:
+        """Acknowledge receipt, guard the request, then run it.
+
+        Guards, in order: the tool is one this node runs, the deadline has
+        not passed, the working folder resolves inside an allowed root, the
+        command is not blocklisted, and a destructive command carries an
+        approval bound to this request id. Any guard failure is a visible
+        ``tool_reject`` with a reason; nothing runs. A repeated request id
+        is acknowledged but not re-processed.
         """
         request_id = frame.get("request_id")
         if not isinstance(request_id, str) or not request_id:
@@ -97,15 +281,65 @@ class NodeChannel:
         if request_id in self._seen_request_ids:
             return
         self._seen_request_ids.add(request_id)
+        if frame.get("tool") != "terminal":
+            await self._reject(
+                websocket,
+                request_id,
+                "unknown_tool",
+                f"This node does not run the tool '{frame.get('tool')}'.",
+            )
+            return
         deadline_ms = frame.get("deadline_ms")
         if isinstance(deadline_ms, int) and deadline_ms < self._now_ms():
-            reason = "expired"
-        else:
-            reason = "not_implemented"
-        await self._send(
-            websocket,
-            {"type": "tool_reject", "request_id": request_id, "reason": reason},
+            await self._reject(websocket, request_id, "expired")
+            return
+        try:
+            working_folder = resolve_working_folder(frame.get("working_folder"))
+        except FolderOutsideAllowedRoots as exc:
+            await self._reject(websocket, request_id, "bad_working_folder", str(exc))
+            return
+        except ValueError as exc:
+            await self._reject(websocket, request_id, "bad_working_folder", str(exc))
+            return
+        args = frame.get("args") if isinstance(frame.get("args"), dict) else {}
+        command = str(args.get("command") or "")
+        try:
+            kind, detail = classify_terminal_command(command)
+        except Exception as exc:  # noqa: BLE001 -- a classifier failure refuses, never runs
+            await self._reject(
+                websocket, request_id, "bad_request", f"Could not screen the command: {exc}"
+            )
+            return
+        if kind == "bad_request":
+            await self._reject(websocket, request_id, "bad_request", detail)
+            return
+        if kind == "blocked":
+            await self._reject(websocket, request_id, "blocked_command", detail)
+            return
+        if kind == "destructive" and frame.get("approved") is not True:
+            await self._reject(
+                websocket,
+                request_id,
+                "destructive_denied",
+                "This command is destructive, so it needs an explicit approval for this request.",
+            )
+            return
+        # The cancel event exists before the run task starts: a tool_cancel
+        # that arrives in the meantime must still kill the run, not be lost
+        # to the race between accepting the request and starting it.
+        cancel_event = threading.Event()
+        self._run_cancels[request_id] = cancel_event
+        run_task = asyncio.create_task(
+            self._run_tool_request(
+                websocket,
+                request_id = request_id,
+                command = command,
+                deadline_ms = int(deadline_ms) if isinstance(deadline_ms, int) else self._now_ms() + 300_000,
+                working_folder = working_folder,
+                cancel_event = cancel_event,
+            )
         )
+        self._running[request_id] = run_task
 
     async def _handle_frame(self, websocket, frame: dict) -> bool:
         """Handle one hub frame. Returns False when the connection must close."""
@@ -122,7 +356,9 @@ class NodeChannel:
         if frame_type == "tool_cancel":
             request_id = frame.get("request_id")
             if isinstance(request_id, str):
-                self._seen_request_ids.discard(request_id)
+                # Kill the process group; the run answers as cancelled.
+                # The id stays seen, so a re-sent request is not re-run.
+                self._cancel_running(request_id)
             return True
         if frame_type == "error":
             return True
@@ -185,6 +421,12 @@ class NodeChannel:
         finally:
             self.connected = False
             heartbeat_task.cancel()
+            # A dropped channel kills every in-flight run: the design's
+            # rule is that nothing keeps running headless after the hub
+            # goes away, and a reconnect never resumes an old run.
+            self._cancel_running()
+            for task in list(self._running.values()):
+                task.cancel()
 
     async def run_forever(self) -> None:
         """Keep the channel up: connect, drive, back off, reconnect.
@@ -242,6 +484,25 @@ class NodeChannel:
 # One task per hub; the executor routes start them, tests replace them.
 
 _channel_tasks: dict[str, asyncio.Task] = {}
+_channels: dict[str, NodeChannel] = {}
+
+# The application's event loop, recorded at startup: sync endpoints (the
+# pairing grant is one) cannot reach a running loop, so the autostart uses
+# this one to schedule channel tasks from any thread.
+_app_loop: asyncio.AbstractEventLoop | None = None
+
+
+def set_app_event_loop(loop: asyncio.AbstractEventLoop | None) -> None:
+    """Record the loop node channels run on; called once at app startup."""
+    global _app_loop
+    _app_loop = loop
+
+
+def _channel_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return _app_loop
 
 
 def channel_task_running(hub_install_id: str) -> bool:
@@ -256,9 +517,82 @@ def start_node_channel(hub_install_id: str, hub_base_url: str) -> bool:
     channel = NodeChannel(hub_base_url, hub_install_id)
     task = asyncio.get_running_loop().create_task(channel.run_forever())
     _channel_tasks[hub_install_id] = task
+    _channels[hub_install_id] = channel
 
     def _forget(_task: asyncio.Task) -> None:
         _channel_tasks.pop(hub_install_id, None)
+        _channels.pop(hub_install_id, None)
 
     task.add_done_callback(_forget)
     return True
+
+
+def stop_node_channel(hub_install_id: str) -> bool:
+    """Stop the node channel to one hub, killing any in-flight runs.
+
+    Returns False when no channel was running. The stop is graceful first
+    (the channel's own stop event ends its reconnect loop), then the task
+    is cancelled so a run in progress does not linger.
+    """
+    channel = _channels.pop(hub_install_id, None)
+    task = _channel_tasks.pop(hub_install_id, None)
+    if channel is None and task is None:
+        return False
+    if channel is not None:
+        channel.stop()
+    if task is not None and not task.done():
+        task.cancel()
+    return True
+
+
+def ensure_node_channels_started() -> list[str]:
+    """Start this node's channel to every paired hub, when the switch is on.
+
+    This is the autostart: app startup, the executor switch turning on,
+    and a new pairing all call it, so the channel no longer needs the
+    manual ``POST /channel/start``. Hubs already connected are skipped.
+    Callable from sync endpoints too: the channel task is scheduled on
+    the app loop recorded at startup when there is no running loop here.
+    Returns the hub install ids whose channels were started by this call.
+    Never raises: a hub that cannot be started now is retried by the next call.
+    """
+    try:
+        if not get_executor_enabled():
+            return []
+        hubs = grants_db.list_paired_hubs()
+    except Exception:
+        return []
+    loop = _channel_loop()
+    if loop is None:
+        return []
+    started = []
+    for hub in hubs:
+        if hub.get("revoked_at") is not None:
+            continue
+        hub_install_id = hub.get("hub_install_id")
+        base_url = hub.get("base_url")
+        if not hub_install_id or not base_url:
+            continue
+        if channel_task_running(hub_install_id):
+            continue
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is loop:
+            if start_node_channel(hub_install_id, base_url):
+                started.append(hub_install_id)
+        else:
+            # From another thread: schedule the start on the app loop.
+            def _start(
+                _hub_install_id: str = hub_install_id,
+                _base_url: str = base_url,
+            ) -> None:
+                start_node_channel(_hub_install_id, _base_url)
+
+            try:
+                loop.call_soon_threadsafe(_start)
+            except RuntimeError:
+                continue
+            started.append(hub_install_id)
+    return started

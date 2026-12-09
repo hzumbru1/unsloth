@@ -3,9 +3,9 @@
 
 """What this install advertises when it pairs or checks in as an executor node.
 
-The advertisement is honest about what exists today: the OS and shell, and an
-empty tool list. Terminal and file tools are not advertised until the slice
-that runs them lands, so a hub never offers a node for work it cannot do.
+The advertisement is honest about what exists today: the OS and shell, and
+the terminal tool. File tools are not advertised until the slice that runs
+them lands, so a hub never offers a node for work it cannot do.
 """
 
 from __future__ import annotations
@@ -27,6 +27,6 @@ def node_capabilities() -> dict:
     return {
         "os": platform.system().lower(),
         "shell": shell,
-        # No tools run on a node yet; the terminal slice fills this in.
-        "tools": [],
+        # The terminal tool runs on a node; see core/executor/terminal.py.
+        "tools": ["terminal"],
     }
