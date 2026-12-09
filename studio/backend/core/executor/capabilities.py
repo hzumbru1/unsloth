@@ -32,6 +32,8 @@ def node_capabilities() -> dict:
         # core/executor/computer.py. A headless machine advertises
         # neither, so a hub never offers it work it cannot do.
         tools.extend(["screenshot", "computer"])
+    from core.executor.sandbox import node_sandbox_capability
+
     return {
         "os": platform.system().lower(),
         "shell": shell,
@@ -40,6 +42,11 @@ def node_capabilities() -> dict:
         # The tier this node offers by default; a per-hub tier replaces it
         # in the hello and status the node sends to that hub.
         "tier": get_node_tier(),
+        # The OS sandbox this node can actually provide for remote runs:
+        # backend, availability, and the level that applies. A per-hub
+        # effective level replaces this in the hello and status the node
+        # sends to that hub, next to the per-hub tier.
+        "sandbox": node_sandbox_capability(),
     }
 
 

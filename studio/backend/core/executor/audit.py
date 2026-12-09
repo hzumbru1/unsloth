@@ -48,6 +48,7 @@ EVENT_CHANNEL_REFUSED = "channel_refused"
 # to the settled run.
 EVENT_LATE_RESULT = "late_result"
 EVENT_TIER_CHANGED = "tier_changed"
+EVENT_SANDBOX_LEVEL_CHANGED = "sandbox_level_changed"
 EVENT_CEILING_CHANGED = "ceiling_changed"
 EVENT_GRANT_REVOKED = "grant_revoked"
 # File transfers: start, completion, failure and cancellation, each with

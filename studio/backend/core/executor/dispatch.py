@@ -47,6 +47,7 @@ from core.executor.limits import (
     RateLimitError,
     chat_rate_limiter,
 )
+from core.executor.sandbox import SandboxRefusedError
 from core.executor.targets import TargetUnavailableError, resolve_executor_target
 
 # A result that arrives shortly after the deadline still lands instead of
@@ -144,6 +145,66 @@ def release_run_slot(connection, chat_id: str) -> None:
         connection.active_by_chat[chat_id] = remaining
     else:
         connection.active_by_chat.pop(chat_id, None)
+
+
+def _advertised_sandbox(resolution) -> dict | None:
+    """The sandbox capability a node advertised, when it sent a valid one."""
+    capabilities = resolution.capabilities
+    if not isinstance(capabilities, dict):
+        return None
+    sandbox = capabilities.get("sandbox")
+    return sandbox if isinstance(sandbox, dict) else None
+
+
+def _sandbox_detail(sandbox: dict | None) -> str:
+    """One line naming a run's confinement, for an audit row or a run record."""
+    if not isinstance(sandbox, dict):
+        return ""
+    level = sandbox.get("level")
+    backend = sandbox.get("backend")
+    os_isolated = sandbox.get("os_isolated") is True
+    if level == "off":
+        return " Sandbox off (full-tier grant)."
+    if os_isolated:
+        return f" Sandbox {level} via {backend or 'OS sandbox'}, OS-isolated."
+    if level == "low":
+        return " Sandbox low, policy jail only."
+    return f" Sandbox {level or 'unknown'}."
+
+
+def _check_advertised_sandbox(
+    resolution, *, request_id: str | None, chat_id: str, node_install_id: str
+) -> None:
+    """Refuse a terminal dispatch to a node that advertises no sandbox.
+
+    The node re-enforces the same rule on receipt with a fresh probe,
+    so this is a fast path, never the authority. A node that does not
+    advertise sandbox capability at all predates this slice: the hub
+    cannot verify it, so the dispatch proceeds and the node enforces.
+    """
+    from core.executor.sandbox import SandboxRefusedError
+
+    sandbox = _advertised_sandbox(resolution)
+    if sandbox is None:
+        return
+    if sandbox.get("effective_level") == "high" and sandbox.get("available") is False:
+        reason = sandbox.get("reason") or "no working OS sandbox backend"
+        detail = (
+            "The node cannot run commands in the OS sandbox "
+            f"({reason}), and its sandbox level is high, so the run is "
+            "refused rather than run unsandboxed."
+        )
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = "sandbox_unavailable",
+            detail = detail,
+        )
+        raise SandboxRefusedError("sandbox_unavailable", detail)
 
 
 def check_hub_tier(
@@ -364,6 +425,15 @@ async def dispatch_tool_request(
                 detail = exc.detail,
             )
             raise
+    if tool == "terminal":
+        # A node advertising high with no working backend is refused
+        # before anything is sent; the node re-enforces on receipt.
+        _check_advertised_sandbox(
+            resolution,
+            request_id = request_id,
+            chat_id = chat_id,
+            node_install_id = node_install_id,
+        )
     # The per-node ceiling and the per-chat cap share one check (see
     # acquire_run_slot): a refused dispatch never holds a slot.
     try:
@@ -444,6 +514,12 @@ async def dispatch_tool_request(
         command = _run_command(tool, args),
         working_folder = working_folder,
         approved = approved,
+        # The confinement the dispatch expects, from the node's
+        # advertisement; the node's answer carries what actually ran,
+        # and finish_run records that instead.
+        sandbox_level = (
+            _advertised_sandbox(resolution) or {}
+        ).get("effective_level"),
     ):
         existing = runs.get_run(request_id)
         if existing is not None:
@@ -669,6 +745,11 @@ def _record_terminal_outcome(
         from core.executor.computer import frame_summary
 
         detail += " " + frame_summary(outcome["frame"])
+    sandbox = outcome.get("sandbox") if isinstance(outcome.get("sandbox"), dict) else None
+    if sandbox is not None:
+        # What confined the run, as it actually ran — from the node's
+        # answer, never from what the dispatch expected.
+        detail += _sandbox_detail(sandbox)
     # The audit row carries the same named reason as the run record
     # (timeout, error, cancelled) — a terminal outcome must be visible
     # in the log with its reason, not just as a bare "failed".
@@ -690,6 +771,9 @@ def _record_terminal_outcome(
         duration_ms = outcome.get("duration_ms"),
         output = outcome.get("output") or "",
         truncated = bool(outcome.get("truncated")),
+        sandbox_level = sandbox.get("level") if sandbox is not None else None,
+        sandbox_backend = sandbox.get("backend") if sandbox is not None else None,
+        os_isolated = sandbox.get("os_isolated") is True if sandbox is not None else None,
     )
 
 
@@ -898,6 +982,11 @@ def execute_remote_terminal_sync(
             return (
                 f"Error: this terminal call was already dispatched "
                 f"(run is {exc.existing_status}); it will not run twice."
+            )
+        except SandboxRefusedError as exc:
+            return (
+                f"Error: {display_name} refused the terminal call "
+                f"({exc.reason}). {exc.detail}"
             )
         except ValueError as exc:
             return f"Error: {exc}"

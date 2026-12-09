@@ -234,6 +234,17 @@ class LocalLimitsResponse(BaseModel):
     max_transfer_bytes: int
 
 
+class SandboxPayload(BaseModel):
+    sandbox_level: str
+
+
+class SandboxResponse(BaseModel):
+    sandbox_level: str
+    # The OS sandbox this node can actually provide, as the hub sees it:
+    # backend, availability, reason, and the level that applies.
+    sandbox: dict
+
+
 class FileTransferResponse(BaseModel):
     transfer_id: str
     status: str
@@ -449,6 +460,13 @@ def _push_node_status(identity: NodeIdentity) -> tuple[int, int]:
             **base_capabilities,
             "tier": get_node_tier(hub["hub_install_id"]),
         }
+        # The sandbox advertisement carries the effective level for this
+        # grant's tier next to the tier, for the same reason.
+        from core.executor.sandbox import node_sandbox_capability
+
+        capabilities["sandbox"] = node_sandbox_capability(
+            tier = capabilities["tier"]
+        )
         payload = {
             "capabilities": capabilities,
             "version": str(EXECUTOR_PROTOCOL_VERSION),
@@ -1419,6 +1437,7 @@ async def send_tool_request(
         NodeBusyError,
         TierDeniedError,
     )
+    from core.executor.sandbox import SandboxRefusedError
 
     if not _is_install_id(install_id):
         raise HTTPException(status_code = 404, detail = "Executor node not found.")
@@ -1478,6 +1497,13 @@ async def send_tool_request(
             ),
         ) from exc
     except TierDeniedError as exc:
+        raise HTTPException(
+            status_code = 409, detail = exc.detail
+        ) from exc
+    except SandboxRefusedError as exc:
+        # A sandbox refusal is a 409, not the 400 a plain ValueError
+        # would get: the request is well-formed, the node cannot run it
+        # confined at its level.
         raise HTTPException(
             status_code = 409, detail = exc.detail
         ) from exc
@@ -1958,6 +1984,73 @@ def update_local_limits(
     return {
         "max_concurrent_runs": get_node_max_concurrent_runs(),
         "max_transfer_bytes": get_node_max_transfer_bytes(),
+    }
+
+
+@router.get("/sandbox", response_model = SandboxResponse)
+def read_node_sandbox(
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """This node's OS-sandbox level for remote runs, and what it can provide.
+
+    The level is the node's own policy; the capability is what the OS
+    sandbox probe says this machine can actually do right now.
+    """
+    from core.executor.sandbox import node_sandbox_capability
+    from core.executor.tiers import get_node_sandbox_level
+
+    return {
+        "sandbox_level": get_node_sandbox_level(),
+        "sandbox": node_sandbox_capability(),
+    }
+
+
+@router.put("/sandbox", response_model = SandboxResponse)
+def update_node_sandbox(
+    payload: SandboxPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Set this node's OS-sandbox level for remote runs (``high``/``low``/``off``).
+
+    Owner-only. Applies to the next request, never to a run already
+    going. Storing ``off`` does not by itself run anything unconfined:
+    it is honoured only for a grant whose tier is ``full``; for any
+    other tier it clamps back to ``high``. The next check-in advertises
+    the new level to every paired hub.
+    """
+    from core.executor.sandbox import node_sandbox_capability
+    from core.executor.tiers import get_node_sandbox_level, set_node_sandbox_level
+
+    previous = get_node_sandbox_level()
+    try:
+        level = set_node_sandbox_level(payload.sandbox_level)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    if previous != level:
+        try:
+            own_install_id = node_identity().install_id
+        except RuntimeError:
+            own_install_id = None
+        audit.record_event(
+            audit.EVENT_SANDBOX_LEVEL_CHANGED,
+            node_install_id = own_install_id,
+            actor = ACTOR_OWNER,
+            outcome = "changed",
+            detail = (
+                "This node's sandbox level for remote runs changed: "
+                f"{previous} -> {level}."
+            ),
+        )
+    try:
+        identity = node_identity()
+        _push_node_status(identity)
+    except RuntimeError:
+        pass
+    return {
+        "sandbox_level": get_node_sandbox_level(),
+        "sandbox": node_sandbox_capability(),
     }
 
 

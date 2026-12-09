@@ -141,12 +141,29 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             exit_code INTEGER,
             duration_ms INTEGER,
             truncated INTEGER NOT NULL DEFAULT 0,
+            sandbox_level TEXT,
+            sandbox_backend TEXT,
+            -- Nullable on purpose: unknown until the node reports what
+            -- actually ran. A running run must not read as "not
+            -- isolated" before it has reported anything.
+            os_isolated INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
             completed_at INTEGER
         )
         """
     )
+    # Runs recorded before the sandbox columns existed backfill below.
+    run_columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(executor_runs)").fetchall()
+    }
+    for column, spec in (
+        ("sandbox_level", "TEXT"),
+        ("sandbox_backend", "TEXT"),
+        ("os_isolated", "INTEGER"),
+    ):
+        if column not in run_columns:
+            conn.execute(f"ALTER TABLE executor_runs ADD COLUMN {column} {spec}")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_executor_runs_chat "
         "ON executor_runs (chat_id, created_at DESC, request_id DESC)"

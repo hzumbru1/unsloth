@@ -87,6 +87,18 @@ def _row_to_dict(row) -> dict:
         "exit_code": row["exit_code"],
         "duration_ms": row["duration_ms"],
         "truncated": bool(row["truncated"]),
+        # What confined the run, as it actually ran: the level the
+        # dispatch expected, replaced on close by the node's answer.
+        # ``None`` for a run recorded before these columns existed, or
+        # for a tool with no subprocess to confine — and for a run
+        # still going, whose isolation is unknown until the node
+        # reports it. Never ``False`` by default: a running run must
+        # not read as "not isolated" before it has reported anything.
+        "sandbox_level": row["sandbox_level"],
+        "sandbox_backend": row["sandbox_backend"],
+        "os_isolated": (
+            bool(row["os_isolated"]) if row["os_isolated"] is not None else None
+        ),
         "created_at": int(row["created_at"]),
         "updated_at": int(row["updated_at"]),
         "completed_at": row["completed_at"],
@@ -102,10 +114,13 @@ def create_run(
     command: str = "",
     working_folder: str | None = None,
     approved: bool = False,
+    sandbox_level: str | None = None,
     now_ms: int | None = None,
 ) -> bool:
     """Insert one run in status ``running``; ``False`` when it already exists
-    or could not be written. Never raises."""
+    or could not be written. Never raises. ``sandbox_level`` is the
+    confinement the dispatch expects, from the node's advertisement;
+    the node's answer replaces it on close with what actually ran."""
     try:
         conn = grants_db._connection()
         try:
@@ -116,9 +131,10 @@ def create_run(
                     (request_id, chat_id, node_install_id, tool, command,
                      working_folder, approved, status, reason, output,
                      output_chars, exit_code, duration_ms, truncated,
+                     sandbox_level, sandbox_backend, os_isolated,
                      created_at, updated_at, completed_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '', 0, NULL, NULL, 0,
-                        ?, ?, NULL)
+                        ?, NULL, NULL, ?, ?, NULL)
                 """,
                 (
                     str(request_id),
@@ -129,6 +145,7 @@ def create_run(
                     str(working_folder) if working_folder is not None else None,
                     1 if approved else 0,
                     STATUS_RUNNING,
+                    str(sandbox_level) if sandbox_level is not None else None,
                     now,
                     now,
                 ),
@@ -204,6 +221,9 @@ def finish_run(
     duration_ms: int | None = None,
     output: str | None = None,
     truncated: bool | None = None,
+    sandbox_level: str | None = None,
+    sandbox_backend: str | None = None,
+    os_isolated: bool | None = None,
     now_ms: int | None = None,
 ) -> bool:
     """Close a run with its terminal outcome; ``True`` when it transitioned.
@@ -214,7 +234,8 @@ def finish_run(
     what streamed in — a progress frame dropped because no callback was
     registered — the result's output is authoritative and replaces the
     recorded prefix; it never shortens what the user already saw
-    streaming. Never raises.
+    streaming. Never raises. The sandbox fields, when given, replace the
+    level the dispatch expected with what the node reports actually ran.
     """
     if status not in TERMINAL_STATUSES:
         return False
@@ -251,6 +272,9 @@ def finish_run(
                 UPDATE executor_runs
                    SET status = ?, reason = ?, output = ?, output_chars = ?,
                        exit_code = ?, duration_ms = ?, truncated = ?,
+                       sandbox_level = COALESCE(?, sandbox_level),
+                       sandbox_backend = COALESCE(?, sandbox_backend),
+                       os_isolated = COALESCE(?, os_isolated),
                        updated_at = ?, completed_at = ?
                  WHERE request_id = ? AND status = ?
                 """,
@@ -262,6 +286,9 @@ def finish_run(
                     int(exit_code) if exit_code is not None else None,
                     int(duration_ms) if duration_ms is not None else None,
                     1 if new_truncated else 0,
+                    str(sandbox_level) if sandbox_level is not None else None,
+                    str(sandbox_backend) if sandbox_backend is not None else None,
+                    1 if os_isolated is True else 0 if os_isolated is False else None,
                     now,
                     now,
                     str(request_id),
@@ -334,6 +361,7 @@ def list_runs(
                        working_folder, approved, status, reason,
                        {output_expr} AS output,
                        output_chars, exit_code, duration_ms, truncated,
+                       sandbox_level, sandbox_backend, os_isolated,
                        created_at, updated_at, completed_at
                   FROM executor_runs
                 {clause}

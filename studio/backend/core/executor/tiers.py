@@ -209,11 +209,14 @@ def node_policy_path() -> Path:
 
 
 def _default_policy() -> dict:
+    from core.executor.sandbox import DEFAULT_SANDBOX_LEVEL
+
     return {
         "default_tier": DEFAULT_TIER,
         "tiers": {},
         "max_concurrent_runs": DEFAULT_MAX_CONCURRENT_RUNS,
         "max_transfer_bytes": DEFAULT_MAX_TRANSFER_BYTES,
+        "sandbox_level": DEFAULT_SANDBOX_LEVEL,
     }
 
 
@@ -251,6 +254,9 @@ def get_node_policy() -> dict:
         )
     except ValueError:
         pass
+    from core.executor.sandbox import normalize_sandbox_level
+
+    policy["sandbox_level"] = normalize_sandbox_level(payload.get("sandbox_level"))
     return policy
 
 
@@ -330,6 +336,32 @@ def set_node_max_concurrent_runs(value: int) -> int:
 def get_node_max_transfer_bytes() -> int:
     """This node's own cap on a single transferred file, in bytes."""
     return get_node_policy()["max_transfer_bytes"]
+
+
+def get_node_sandbox_level() -> str:
+    """This node's OS-sandbox level for remote runs (``high`` by default)."""
+    from core.executor.sandbox import normalize_sandbox_level
+
+    return normalize_sandbox_level(get_node_policy().get("sandbox_level"))
+
+
+def set_node_sandbox_level(value: object) -> str:
+    """Store this node's OS-sandbox level for remote runs.
+
+    Owner-only through ``PUT /api/executor/sandbox``. Applies to the
+    next request, never to a run already going. Storing ``off`` does not
+    by itself run anything unconfined: ``off`` is honoured only for a
+    grant whose tier is ``full`` (see
+    ``core.executor.sandbox.effective_sandbox_level``); for any other
+    tier it clamps back to ``high``.
+    """
+    from core.executor.sandbox import validate_sandbox_level
+
+    level = validate_sandbox_level(value)
+    policy = get_node_policy()
+    policy["sandbox_level"] = level
+    _save_node_policy(policy)
+    return level
 
 
 def set_node_max_transfer_bytes(value: int) -> int:

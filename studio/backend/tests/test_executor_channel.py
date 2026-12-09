@@ -70,6 +70,12 @@ def tmp_studio_root(tmp_path, monkeypatch):
     (share / "studio_install_id").write_text(INSTALL_ID + "\n", encoding = "utf-8")
     grants_db.reset_schema_state_for_tests()
     registry._connections.clear()
+    # The node's folders point at the tmp dir: without this the default
+    # folder is the real home, which the OS sandbox refuses when it
+    # contains a nested host mount.
+    from core.executor.terminal import set_node_folders
+
+    set_node_folders([str(tmp_path)], str(tmp_path))
     return tmp_path
 
 
@@ -538,7 +544,7 @@ def test_node_client_hello_is_signed_and_acknowledged(monkeypatch):
     assert channel.connected is False  # cancelled after the ack
 
 
-def test_node_client_executes_a_terminal_tool_request(monkeypatch):
+def test_node_client_executes_a_terminal_tool_request(monkeypatch, tmp_studio_root):
     _fake_identity(monkeypatch)
     channel = NodeChannel("http://hub:8787", HUB_ID)
     ack = json.dumps(

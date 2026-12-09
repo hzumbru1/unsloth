@@ -22,6 +22,20 @@ Execution itself reuses Studio's local shell selection (``_get_shell_cmd``)
 and runs the command as the same OS user, streaming stdout/stderr back in
 bounded chunks.
 
+The kernel sandbox (``core.executor.sandbox``) is the second layer, and
+the real enforcement: at level ``high`` (the default) the command runs
+inside the OS sandbox Studio already uses locally (bubblewrap on Linux,
+Seatbelt on macOS, the MXC process container on Windows), with the
+working folder as the one writable area. The sandbox is required, never
+fallen back from — an unavailable backend, an unsafe working folder,
+or a dead launcher refuses the run visibly (``SandboxRefusedError``)
+instead of running it unsandboxed. At level ``low`` there is no OS
+sandbox and the policy jail is the only confinement; at level ``off``
+there is neither, and ``off`` is honoured only for a ``full``-tier
+grant. The run result carries the level, backend, and whether OS
+isolation was actually active, so the hub records what confined the
+run rather than what was asked for.
+
 What the jail is and is not: it is a static scan of the command text plus a
 scrubbed child environment, not a kernel sandbox. It catches the escapes
 the runtime can see before execution — absolute and ``..`` paths in write
@@ -29,15 +43,15 @@ positions, shell redirections, ``cd`` out of the folder, symlinks in a
 write target's path, and environment tricks such as ``LD_PRELOAD`` or a
 ``HOME`` pointing elsewhere. It does not confine what the shell computes at
 runtime: a command that builds a path dynamically (``python -c`` opening a
-path assembled from pieces, ``$(...)`` expansions, ``$HOME`` before the
-scrubbed environment applies) can still reach outside the folder, and reads
-of system paths (``/usr/bin``, shared libraries) are allowed because the
-shell needs them to run at all. The restricted tier refuses reads outside
-the folder at the policy layer; the jail does not try to. A kernel-level
-confinement (the local ``os_sandbox`` bwrap/sandbox-exec launch) is not
-wired in here: its grant model refuses the home folder, which is the node's
-default working folder, and it is built around a local session's project
-folder, not a node's. That gap is stated, not hidden.
+path assembled from pieces, ``$(...)`` expansions) can still reach outside
+the folder, and reads of system paths (``/usr/bin``, shared libraries) are
+allowed because the shell needs them to run at all. The restricted tier
+refuses reads outside the folder at the policy layer; the jail does not
+try to. The OS sandbox above is what binds those runtime-computed paths:
+inside it, a write outside the working folder fails at the kernel, not
+at the scan. The sandbox does not confine the network, and it binds the
+working folder as given — a working folder that is the whole home
+confines writes to the home, not to a project subfolder.
 """
 
 from __future__ import annotations
@@ -144,6 +158,13 @@ class TerminalResult:
     truncated: bool
     timed_out: bool
     cancelled: bool = False
+    # What confined the run: the sandbox level that applied, the OS
+    # backend that ran it (``None`` when there was no OS sandbox), and
+    # whether OS isolation was actually active. The hub records these,
+    # so a run's confinement is what happened, not what was asked for.
+    sandbox_level: str = "low"
+    sandbox_backend: str | None = None
+    os_isolated: bool = False
 
     @property
     def status(self) -> str:
@@ -501,6 +522,7 @@ def run_terminal(
     cancel_event: threading.Event | None = None,
     max_chars: int = NODE_TOOL_OUTPUT_MAX_CHARS,
     enforce_jail: bool = True,
+    sandbox_level: str | None = None,
 ) -> TerminalResult:
     """Run *command* in *working_folder* until it finishes or the deadline.
 
@@ -511,8 +533,35 @@ def run_terminal(
     (the default) the command is refused before it runs when it escapes
     the folder, and the child runs with a scrubbed environment; pass
     ``False`` only for callers that already confined the command.
+
+    ``sandbox_level`` is the *effective* level for this run (the caller
+    computes it from the node's level and the grant's tier); ``None``
+    resolves the node's configured level with no tier, so ``off``
+    clamps back to ``high``. At ``high`` the command runs inside the OS
+    sandbox (``core.executor.sandbox.prepare_sandboxed_launch``), which
+    is required: an unavailable backend, an unsafe working folder, or
+    a build failure raises ``SandboxRefusedError`` and nothing runs.
+    At ``low`` the policy jail is the only confinement; at ``off`` there
+    is neither jail nor sandbox. A dead sandbox launcher (its error in
+    the output, the command never having run) raises
+    ``SandboxRefusedError`` too, after the run, rather than reporting
+    a failed command.
     """
     folder = Path(working_folder)
+    if sandbox_level is None:
+        from core.executor.sandbox import effective_sandbox_level
+        from core.executor.tiers import get_node_sandbox_level
+
+        level = effective_sandbox_level(get_node_sandbox_level(), None)
+    else:
+        from core.executor.sandbox import normalize_sandbox_level
+
+        level = normalize_sandbox_level(sandbox_level)
+    if level == "off":
+        # Full-trust only (the caller gates this on a full-tier grant):
+        # no jail, no OS sandbox. The blocklist and the destructive gate
+        # already ran before this function; they still apply.
+        enforce_jail = False
     if enforce_jail:
         check_command_confined(command, folder)
         env = sanitized_node_env(folder)
@@ -520,6 +569,40 @@ def run_terminal(
         env = None
     started = time.monotonic()
     argv = _shell_argv(command)
+    prepared = None
+    sandbox_backend: str | None = None
+    os_isolated = False
+    if level == "high":
+        from core.executor import sandbox as node_sandbox
+
+        try:
+            prepared = node_sandbox.prepare_sandboxed_launch(
+                argv,
+                folder,
+                env if env is not None else dict(os.environ),
+                cancel_event = cancel_event,
+            )
+        except Exception as exc:  # noqa: BLE001 -- every build failure refuses
+            if cancel_event is not None and cancel_event.is_set():
+                # The run was stopped while the sandbox was being built:
+                # that is a cancellation, not a sandbox failure — the
+                # command never ran, and the caller reports it as
+                # cancelled rather than refused.
+                return TerminalResult(
+                    exit_code = None,
+                    output = "",
+                    duration_ms = int((time.monotonic() - started) * 1000),
+                    truncated = False,
+                    timed_out = False,
+                    cancelled = True,
+                    sandbox_level = level,
+                    sandbox_backend = None,
+                    os_isolated = False,
+                )
+            raise node_sandbox.sandbox_refusal_from(exc) from exc
+        sandbox_backend = prepared.backend
+        if prepared.execution_record is not None:
+            os_isolated = bool(prepared.execution_record.os_isolation)
     popen_kwargs: dict = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
@@ -529,12 +612,28 @@ def run_terminal(
         "errors": "replace",
         "cwd": str(folder),
     }
-    if env is not None:
-        popen_kwargs["env"] = env
-    if sys.platform == "win32":
-        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    if prepared is not None:
+        # The launch owns the argv (bwrap/sandbox-exec prefix), workdir,
+        # env and pre-exec; the pre-exec is what puts the child in its
+        # own session, so Popen must not also ask for a new session.
+        popen_kwargs["cwd"] = prepared.workdir
+        popen_kwargs["env"] = prepared.env
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        elif prepared.preexec_fn is not None:
+            popen_kwargs["preexec_fn"] = prepared.preexec_fn
+        else:
+            popen_kwargs["start_new_session"] = True
+        popen_kwargs["close_fds"] = prepared.close_fds
+        if prepared.pass_fds:
+            popen_kwargs["pass_fds"] = tuple(prepared.pass_fds)
     else:
-        popen_kwargs["start_new_session"] = True
+        if env is not None:
+            popen_kwargs["env"] = env
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            popen_kwargs["start_new_session"] = True
 
     chunks: queue.Queue[str | None] = queue.Queue()
     output_parts: list[str] = []
@@ -552,7 +651,18 @@ def run_terminal(
         finally:
             chunks.put(None)
 
-    proc = subprocess.Popen(argv, **popen_kwargs)
+    if prepared is not None:
+        from core.inference import os_sandbox
+
+        try:
+            proc = os_sandbox.spawn_prepared_launch(prepared, **popen_kwargs)
+        except BaseException:
+            # The launch was built but never started: its private temp
+            # dir and owned files are still ours to clean up.
+            prepared.cleanup()
+            raise
+    else:
+        proc = subprocess.Popen(argv, **popen_kwargs)
     reader = threading.Thread(target = _reader, args = (proc,), daemon = True)
     reader.start()
 
@@ -606,14 +716,40 @@ def run_terminal(
         # after joining so no buffered output is lost.
         reader.join(timeout = 5)
         _drain()
+        if prepared is not None:
+            prepared.cleanup()
     duration_ms = int((time.monotonic() - started) * 1000)
+    output = "".join(output_parts)
+    if prepared is not None and os_isolated:
+        # A dead launcher writes its own error before the command runs:
+        # that is a sandbox failure, not a failed command, and the stale
+        # probe verdict is dropped so the next check re-probes.
+        from core.executor.sandbox import launcher_failed
+
+        if launcher_failed(output, sandbox_backend or "", exit_code = proc.returncode):
+            try:
+                from core.inference.sandbox_probe import reset_probe_cache
+
+                reset_probe_cache()
+            except Exception:  # noqa: BLE001 -- the refusal stands regardless
+                pass
+            from core.executor.sandbox import SandboxRefusedError
+
+            raise SandboxRefusedError(
+                "sandbox_build_failed",
+                "The OS sandbox launcher failed before the command ran: "
+                + output[:400].strip(),
+            )
     return TerminalResult(
         exit_code = proc.returncode,
-        output = "".join(output_parts),
+        output = output,
         duration_ms = duration_ms,
         truncated = truncated,
         timed_out = timed_out,
         cancelled = cancelled,
+        sandbox_level = level,
+        sandbox_backend = sandbox_backend,
+        os_isolated = os_isolated,
     )
 
 

@@ -283,6 +283,14 @@ class NodeChannel:
                 "truncated": result.truncated,
                 "timed_out": result.timed_out,
                 "cancelled": result.cancelled,
+                # What confined the run, as it actually ran: the hub
+                # records this on the run, so a run's confinement is
+                # what happened, not what was asked for.
+                "sandbox": {
+                    "level": result.sandbox_level,
+                    "backend": result.sandbox_backend,
+                    "os_isolated": result.os_isolated,
+                },
             },
         )
 
@@ -296,6 +304,7 @@ class NodeChannel:
         deadline_ms: int,
         working_folder,
         cancel_event: threading.Event,
+        sandbox_level: str = "high",
     ) -> None:
         """Run one accepted terminal request and answer with tool_result.
 
@@ -305,7 +314,8 @@ class NodeChannel:
         process group and answers as a cancelled result, not a rejection.
         A channel that drops mid-run cancels this task; the process group
         is killed through the event and no answer is attempted on the dead
-        socket.
+        socket. A sandbox that cannot be built refuses here, as a
+        ``tool_reject`` naming it — the command never runs unsandboxed.
         """
         loop = asyncio.get_running_loop()
         started_ms = self._now_ms()
@@ -323,6 +333,7 @@ class NodeChannel:
                     deadline_ms,
                     on_output = _on_output,
                     cancel_event = cancel_event,
+                    sandbox_level = sandbox_level,
                 )
             )
             result = None
@@ -352,8 +363,19 @@ class NodeChannel:
                         break
                 if done:
                     break
+            from core.executor.sandbox import SandboxRefusedError
+
             try:
                 result = await run_task
+            except SandboxRefusedError as exc:
+                # The OS sandbox could not be built (or its launcher
+                # died): the command never ran, so this is a rejection,
+                # not a result — and the hub closes the run as rejected
+                # with the same named reason. _reject audits it locally.
+                await self._reject(
+                    websocket, request_id, exc.reason, exc.detail, chat_id = chat_id
+                )
+                return
             except asyncio.CancelledError:
                 # A cancellation aimed at this task (the channel going away)
                 # must propagate; a cancellation of the run itself arrives
@@ -658,11 +680,13 @@ class NodeChannel:
         Guards, in order: the tool is one this node runs, the deadline has
         not passed, the working folder resolves inside an allowed root, the
         command is not blocklisted, the grant's tier allows the command's
-        classes, the command stays inside the working folder's jail, and
-        the node is under its run ceiling; a destructive command carries an
-        approval bound to this request id. Any guard failure is a visible
-        ``tool_reject`` with a reason; nothing runs. A repeated request id
-        is acknowledged but not re-processed.
+        classes, the command stays inside the working folder's jail (unless
+        the effective sandbox level is ``off``, which only a full tier
+        honours), the OS sandbox is available when the effective level is
+        ``high``, and the node is under its run ceiling; a destructive
+        command carries an approval bound to this request id. Any guard
+        failure is a visible ``tool_reject`` with a reason; nothing runs.
+        A repeated request id is acknowledged but not re-processed.
         """
         request_id = frame.get("request_id")
         if not isinstance(request_id, str) or not request_id:
@@ -767,11 +791,44 @@ class NodeChannel:
                 chat_id = chat_id,
             )
             return
-        try:
-            check_command_confined(command, working_folder)
-        except JailEscapeError as exc:
-            await self._reject(websocket, request_id, "jail_escape", str(exc), chat_id = chat_id)
-            return
+        # The effective sandbox level for this grant's tier: ``off`` is
+        # honoured only for a full tier, anything else clamps back to
+        # ``high``. At ``off`` there is no jail either — the owner chose
+        # full trust for this grant — but the blocklist and the
+        # destructive gate above still applied.
+        from core.executor.sandbox import (
+            SandboxRefusedError,
+            effective_sandbox_level,
+            node_sandbox_capability,
+        )
+        from core.executor.tiers import get_node_sandbox_level
+
+        sandbox_level = effective_sandbox_level(get_node_sandbox_level(), tier)
+        if sandbox_level != "off":
+            try:
+                check_command_confined(command, working_folder)
+            except JailEscapeError as exc:
+                await self._reject(websocket, request_id, "jail_escape", str(exc), chat_id = chat_id)
+                return
+        # The OS sandbox is the real enforcement; the jail above is the
+        # static backstop. At ``high`` a node with no working backend
+        # refuses here, on the cached probe — the launch inside the run
+        # task re-checks authoritatively, so a backend that dies between
+        # the two still refuses rather than running unsandboxed.
+        if sandbox_level == "high":
+            capability = node_sandbox_capability(tier = tier)
+            if not capability.get("available"):
+                await self._reject(
+                    websocket,
+                    request_id,
+                    "sandbox_unavailable",
+                    "This node cannot run commands in the OS sandbox "
+                    f"({capability.get('reason') or 'no working backend'}), "
+                    "and its sandbox level is high, so the run is refused "
+                    "rather than run unsandboxed.",
+                    chat_id = chat_id,
+                )
+                return
         node_limit = get_node_max_concurrent_runs()
         # The ceiling counts terminal runs, file transfers and computer
         # runs together: a transfer or a frame/input request in flight
@@ -809,6 +866,7 @@ class NodeChannel:
                 deadline_ms = int(deadline_ms) if isinstance(deadline_ms, int) else self._now_ms() + 300_000,
                 working_folder = working_folder,
                 cancel_event = cancel_event,
+                sandbox_level = sandbox_level,
             )
         )
         self._running[request_id] = run_task
@@ -1664,12 +1722,18 @@ class NodeChannel:
         """
         identity = node_identity()
         # The hello advertises this grant's tier, so the hub records the
-        # ceiling the node itself enforces; the hub cannot raise it.
+        # ceiling the node itself enforces; the hub cannot raise it. The
+        # sandbox advertisement carries the effective level for this
+        # grant next to it, for the same reason.
         self._own_install_id = identity.install_id
+        from core.executor.sandbox import node_sandbox_capability
         from core.executor.tiers import get_node_tier
 
         capabilities = node_capabilities()
         capabilities["tier"] = get_node_tier(self.hub_install_id)
+        capabilities["sandbox"] = node_sandbox_capability(
+            tier = capabilities["tier"]
+        )
         hello = build_hello(identity, capabilities)
         await self._send(websocket, hello)
         try:

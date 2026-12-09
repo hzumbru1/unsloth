@@ -303,6 +303,7 @@ def test_node_policy_defaults_and_round_trip(tmp_studio_root):
         "tiers": {},
         "max_concurrent_runs": DEFAULT_MAX_CONCURRENT_RUNS,
         "max_transfer_bytes": DEFAULT_MAX_TRANSFER_BYTES,
+        "sandbox_level": "high",
     }
     assert get_node_tier(HUB_ID) == "approve"
     assert set_node_tier(HUB_ID, "restricted") == "restricted"
