@@ -1130,13 +1130,116 @@ def list_audit(
     return {"entries": entries, "count": len(entries)}
 
 
+def _target_display_name(install_id: str) -> str:
+    """The paired node's display name for an error, or a short id."""
+    try:
+        for node in grants_db.list_paired_nodes():
+            if node["node_install_id"] == install_id:
+                return node.get("display_name") or f"node {install_id[:12]}…"
+    except Exception:  # noqa: BLE001 -- a missing name never blocks the error
+        pass
+    return f"node {install_id[:12]}…"
+
+
+def _close_live_channel(install_id: str, *, reason: str) -> None:
+    """Close a live node channel now, from a sync endpoint.
+
+    A revoked node must not keep running until its next frame: closing
+    the socket kills its in-flight runs on the node and fails the hub's
+    pending dispatches, which close their runs with the revoked reason
+    (see ``core.executor.dispatch._channel_close_reason``). Best effort:
+    a close that cannot be scheduled never fails the revoke. Never raises.
+    """
+    connection = registry.get(install_id)
+    if connection is None or connection.websocket is None:
+        return
+    loop = getattr(connection, "loop", None)
+    if loop is None or not loop.is_running():
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(
+            connection.websocket.close(code = 1008, reason = reason), loop
+        )
+    except Exception:  # noqa: BLE001 -- closing a dying channel never fails a revoke
+        return
+
+
+def _resolve_tool_answer(connection: ChannelConnection, frame: dict) -> bool:
+    """Resolve a node's terminal answer to its pending dispatch.
+
+    Returns True when a pending future took the answer. False when the
+    answer is late: no dispatch is waiting for it — the run already
+    settled (timeout, cancel, channel close) — so the result is audited
+    as a late result and discarded, never applied to the settled run.
+    An answer for a request id with no run record at all is an orphan
+    and is dropped without an audit row: there is nothing to attribute it to.
+    """
+    request_id = frame.get("request_id")
+    future = (
+        connection.pending.get(request_id)
+        if isinstance(request_id, str)
+        else None
+    )
+    if future is not None and not future.done():
+        if frame.get("type") == "tool_result":
+            future.set_result(
+                {
+                    "status": frame.get("status") or "ok",
+                    "request_id": request_id,
+                    "exit_code": frame.get("exit_code"),
+                    "output": frame.get("output") or "",
+                    "duration_ms": frame.get("duration_ms"),
+                    "truncated": bool(frame.get("truncated")),
+                    "timed_out": bool(frame.get("timed_out")),
+                    "cancelled": bool(frame.get("cancelled")),
+                    "acknowledged": isinstance(request_id, str)
+                    and request_id in connection.acked_request_ids,
+                }
+            )
+        else:
+            future.set_result(
+                {
+                    "status": "rejected",
+                    "request_id": request_id,
+                    "reason": frame.get("reason"),
+                    "detail": frame.get("detail") or "",
+                    "acknowledged": isinstance(request_id, str)
+                    and request_id in connection.acked_request_ids,
+                }
+            )
+        return True
+    if isinstance(request_id, str):
+        record = runs.get_run(request_id)
+        if record is not None and record["status"] in runs.TERMINAL_STATUSES:
+            audit.record_event(
+                audit.EVENT_LATE_RESULT,
+                node_install_id = connection.node_install_id,
+                chat_id = record.get("chat_id"),
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "discarded",
+                reason = "late_result",
+                detail = (
+                    f"The node answered after the run already settled as "
+                    f"{record['status']} ({record.get('reason') or 'no reason'}); "
+                    f"the late {frame.get('type')} was discarded."
+                ),
+            )
+    return False
+
+
 @router.delete("/nodes/{install_id}", response_model = RevokedResponse)
 def revoke_node(
     install_id: str,
     _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
 ):
-    """Revoke one node grant; a second call reports that nothing changed."""
+    """Revoke one node grant; a second call reports that nothing changed.
+
+    Revoking also closes the node's live channel now, so an in-flight run
+    is cancelled on the node and closed on the hub with the revoked
+    reason, instead of running on until the next heartbeat.
+    """
 
     revoked = grants_db.revoke_paired_node(install_id, _now_ms())
     if revoked:
@@ -1147,6 +1250,7 @@ def revoke_node(
             outcome = "revoked",
             detail = "The hub revoked this node's grant.",
         )
+        _close_live_channel(install_id, reason = "revoked")
     return {"revoked": revoked}
 
 
@@ -1234,7 +1338,11 @@ async def send_tool_request(
     back as a ``tool_reject`` with its reason, never as a local run.
     """
     from core.executor.targets import TargetUnavailableError
-    from core.executor.dispatch import NodeBusyError, TierDeniedError
+    from core.executor.dispatch import (
+        DuplicateRequestError,
+        NodeBusyError,
+        TierDeniedError,
+    )
 
     if not _is_install_id(install_id):
         raise HTTPException(status_code = 404, detail = "Executor node not found.")
@@ -1254,7 +1362,19 @@ async def send_tool_request(
                 status_code = 404, detail = "Executor node not found."
             ) from exc
         raise HTTPException(
-            status_code = 409, detail = f"Executor target is {exc.reason}."
+            status_code = 409,
+            detail = (
+                f"Executor target {_target_display_name(install_id)} "
+                f"is {exc.reason}."
+            ),
+        ) from exc
+    except DuplicateRequestError as exc:
+        raise HTTPException(
+            status_code = 409,
+            detail = (
+                "This tool request was already dispatched "
+                f"(run is {exc.existing_status}); it will not run twice."
+            ),
         ) from exc
     except NodeBusyError as exc:
         raise HTTPException(
@@ -1419,7 +1539,13 @@ async def executor_channel(websocket: WebSocket):
             reason = refusal.reason if refusal is not None else "bad_hello",
             detail = refusal.detail if refusal is not None else "",
         )
-        await websocket.send_json({"type": "error", "detail": refusal.detail})
+        await websocket.send_json(
+            {
+                "type": "error",
+                "reason": refusal.reason if refusal is not None else "bad_hello",
+                "detail": refusal.detail if refusal is not None else "",
+            }
+        )
         await websocket.close(code = 1008, reason = refusal.reason)
         return
     try:
@@ -1495,7 +1621,11 @@ async def executor_channel(websocket: WebSocket):
             )
             if live is None or live.get("revoked_at") is not None:
                 await websocket.send_json(
-                    {"type": "error", "detail": "This node's grant is revoked."}
+                    {
+                        "type": "error",
+                        "reason": "revoked",
+                        "detail": "This node's grant is revoked.",
+                    }
                 )
                 await websocket.close(code = 1008, reason = "revoked")
                 return
@@ -1538,45 +1668,11 @@ async def executor_channel(websocket: WebSocket):
                 if callback is not None and isinstance(text, str) and text:
                     callback(text)
             elif frame_type == "tool_result":
-                request_id = frame.get("request_id")
-                future = (
-                    connection.pending.get(request_id)
-                    if isinstance(request_id, str)
-                    else None
-                )
-                if future is not None and not future.done():
-                    future.set_result(
-                        {
-                            "status": frame.get("status") or "ok",
-                            "request_id": request_id,
-                            "exit_code": frame.get("exit_code"),
-                            "output": frame.get("output") or "",
-                            "duration_ms": frame.get("duration_ms"),
-                            "truncated": bool(frame.get("truncated")),
-                            "timed_out": bool(frame.get("timed_out")),
-                            "cancelled": bool(frame.get("cancelled")),
-                            "acknowledged": isinstance(request_id, str)
-                            and request_id in connection.acked_request_ids,
-                        }
-                    )
+                # Resolves the pending dispatch, or audits and discards a
+                # late answer for a run that already settled.
+                _resolve_tool_answer(connection, frame)
             elif frame_type == "tool_reject":
-                request_id = frame.get("request_id")
-                future = (
-                    connection.pending.get(request_id)
-                    if isinstance(request_id, str)
-                    else None
-                )
-                if future is not None and not future.done():
-                    future.set_result(
-                        {
-                            "status": "rejected",
-                            "request_id": request_id,
-                            "reason": frame.get("reason"),
-                            "detail": frame.get("detail") or "",
-                            "acknowledged": isinstance(request_id, str)
-                            and request_id in connection.acked_request_ids,
-                        }
-                    )
+                _resolve_tool_answer(connection, frame)
             elif frame_type == "error":
                 continue
     except WebSocketDisconnect:

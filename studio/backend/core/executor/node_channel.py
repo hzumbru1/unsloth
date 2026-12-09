@@ -1454,6 +1454,13 @@ class NodeChannel:
         except ValueError as exc:
             raise ConnectionError("The hub answered the hello with invalid JSON.") from exc
         if not isinstance(ack, dict) or ack.get("type") == "error":
+            if isinstance(ack, dict) and ack.get("reason") == "revoked":
+                # The hub cut the grant: reconnecting would only be refused
+                # again, so this is fatal, not a drop to retry. The node
+                # stays revoked until it is paired again.
+                raise ChannelStoppedError(
+                    "The hub revoked this node's grant."
+                )
             raise ConnectionError(
                 f"The hub refused the channel: {ack.get('detail', 'unknown') if isinstance(ack, dict) else 'invalid hello_ack'}."
             )
