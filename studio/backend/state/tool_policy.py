@@ -146,7 +146,17 @@ def needs_tool_confirmation(
     session_id: Optional[str] = None,
     thread_id: Optional[str] = None,
     python_analyses = None,
+    remote_executor: Optional[str] = None,
 ) -> bool:
+    # A destructive terminal call bound for a remote node always pauses for
+    # the chat's Allow/Deny card, in every permission mode including Full
+    # access: the design's destructive-confirmation rule. The node enforces
+    # the same classification, so a card the hub never showed cannot run.
+    if remote_executor is not None and name == "terminal":
+        from core.executor.remote_run import remote_terminal_is_destructive
+
+        if remote_terminal_is_destructive(arguments):
+            return True
     if is_high_risk is None or never_needs is None:
         from core.inference import tools
         is_high_risk = is_high_risk or tools.is_high_risk_tool_call

@@ -1541,6 +1541,11 @@ async def _stream_with_studio_tools(
     unlimited = remaining >= 9999
     session_id = run.session_id
     thread_id = run.thread_id
+    # The node this chat's terminal tool runs on, resolved once per turn and
+    # pinned for it: a target change mid-turn applies to the next turn.
+    from core.executor.remote_run import resolve_chat_executor
+
+    remote_executor = resolve_chat_executor(thread_id)
     tools = policy.tools
     tool_choice = run.tool_choice if run.tool_choice is not None else "auto"
     allowed_tool_names = _tool_names(tools)
@@ -2054,6 +2059,7 @@ async def _stream_with_studio_tools(
                 session_id = session_id,
                 thread_id = thread_id,
                 python_analyses = python_analyses,
+                remote_executor = remote_executor,
             )
             # Sending the user's image always asks, whatever the permission mode.
             needs_confirmation = needs_confirmation or image_share is not None
@@ -2223,6 +2229,10 @@ async def _stream_with_studio_tools(
                         pass
                 if accepts_output_callback(execute_tool):
                     kwargs["output_callback"] = output_callback
+                if remote_executor is not None and accepts_kwarg(
+                    execute_tool, "remote_executor"
+                ):
+                    kwargs["remote_executor"] = remote_executor
                 kwargs.update(search_images_kwargs(execute_tool, call.tool_name))
                 if share is not None:
                     kwargs["mcp_image"] = share["image"]

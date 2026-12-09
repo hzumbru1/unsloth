@@ -1016,6 +1016,21 @@ async def lifespan(app: FastAPI):
     except Exception:  # noqa: BLE001 -- the first tool call probes instead
         _lifespan_log.warning("could not start the sandbox warm-up", exc_info = True)
 
+    # Start this node's executor channels to its paired hubs, when the
+    # executor switch is on: the channel no longer needs the manual
+    # POST /channel/start. A failure here never blocks startup; the switch
+    # and a new pairing retry the start.
+    try:
+        from core.executor.node_channel import (
+            ensure_node_channels_started,
+            set_app_event_loop,
+        )
+
+        set_app_event_loop(asyncio.get_running_loop())
+        ensure_node_channels_started()
+    except Exception:  # noqa: BLE001 -- the channels start on demand instead
+        _lifespan_log.warning("could not start the executor channels", exc_info = True)
+
     # Windows AMD driver with the ROCm/TheRock#7221 idle-eviction bug: one log line, plus gpu.driver_warning.
     try:
         from utils.hardware.hardware import start_amd_driver_check

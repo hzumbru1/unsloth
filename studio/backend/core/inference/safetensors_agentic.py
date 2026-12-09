@@ -625,6 +625,12 @@ def run_safetensors_tool_loop(
     mcp_match_exchange: Optional[dict] = None,
 ) -> Generator[dict, None, None]:
     """Yields status, content, tool_start and tool_end event dicts; content is cumulative text per turn."""
+    # The node this chat's terminal tool runs on, resolved once per
+    # generation and pinned for it: a target change mid-run applies to the
+    # next run, never to the one already going.
+    from core.executor.remote_run import resolve_chat_executor
+
+    remote_executor = resolve_chat_executor(thread_id)
     if mcp_image is not None:
         from core.inference.mcp_image import note_attached_image
         from core.inference.tools import mcp_image_targets
@@ -1506,6 +1512,7 @@ def run_safetensors_tool_loop(
                     sandbox_level = sandbox_level,
                     session_id = session_id,
                     thread_id = thread_id,
+                    remote_executor = remote_executor,
                 ) or requires_os_isolation(
                     confirm_tool_calls = bool(confirm_tool_calls),
                     bypass_permissions = _bypass,
@@ -1608,6 +1615,7 @@ def run_safetensors_tool_loop(
                 session_id = session_id,
                 thread_id = thread_id,
                 python_analyses = python_analyses,
+                remote_executor = remote_executor,
             )
             # Sending the user's image always asks, whatever the permission mode.
             needs_confirm = needs_confirm or image_share is not None
@@ -1760,6 +1768,10 @@ def run_safetensors_tool_loop(
                         kwargs["conversation_branch"] = _extend_live_branch(conversation)
                     if _approved and _accepts_kwarg(execute_tool, "host_access_approved"):
                         kwargs["host_access_approved"] = True
+                    if remote_executor is not None and _accepts_kwarg(
+                        execute_tool, "remote_executor"
+                    ):
+                        kwargs["remote_executor"] = remote_executor
                     # Without a budget the tool clamp is skipped and top_k=8 adds ~4K tokens.
                     if context_length and _accepts_kwarg(
                         execute_tool, "conversation_budget_tokens"

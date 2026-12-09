@@ -35387,6 +35387,21 @@ async def produce_openai_chat_completions(
 
     # Before routing splits, or unsupported parts are silently dropped.
     _reject_unsupported_content_parts(payload)
+    # A chat pinned to a remote node runs only its terminal tool, on that
+    # node: the request is clamped here, at the single funnel every chat
+    # path passes through, so no caller can smuggle local tools in. The
+    # clamp needs the owner: a non-owner pinned to a node gets plain chat,
+    # never remote execution.
+    from core.executor.remote_run import resolve_request_executor
+
+    _request_executor = resolve_request_executor(payload)
+    if _request_executor is not None and _effective_enable_tools(payload) is True:
+        if auth_policy.full_access_permitted():
+            payload.enabled_tools = ["terminal"]
+            payload.mcp_enabled = False
+            payload.bypass_permissions = False
+        else:
+            payload.enabled_tools = []
     await _materialize_sandbox_attachments(payload)
     from core.inference import file_history
 

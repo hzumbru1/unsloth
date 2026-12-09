@@ -15473,6 +15473,10 @@ def execute_tool(
     mcp_image = None,
     started_read: "StartedUrlRead | None" = None,
     python_analyses: "PythonCallAnalyses | None" = None,
+    # The paired node this chat's terminal tool runs on, or None for local
+    # execution. Set by the tool loops from the chat's pinned target; a
+    # non-terminal tool with a remote executor is refused, never run here.
+    remote_executor: str | None = None,
 ) -> str:
     """Runs a tool by name; disable_sandbox skips python/terminal checks, blocklist and caps (secrets stay stripped); tool_execution_mode full is refused here."""
     from state.tool_policy import require_tool_access
@@ -15511,6 +15515,15 @@ def execute_tool(
     effective_timeout = (
         timeout if timeout is None or isinstance(timeout, (int, float)) else _EXEC_TIMEOUT
     )
+    # A chat pinned to a remote node never executes here: only its terminal
+    # tool runs, on the node, through the executor channel. Anything else
+    # the model asks for is a visible refusal, never a local run.
+    if remote_executor is not None and name != "terminal":
+        return (
+            "Error: this chat runs on a remote node, so only the terminal tool "
+            "is available there. Pick plain chat or a local target to run "
+            f"'{name}' here."
+        )
     if is_browser_tool(name):
         result = execute_browser_tool(
             name,
@@ -15794,6 +15807,26 @@ def execute_tool(
                 host_access_approved = host_access_approved,
             )
     if name == "terminal":
+        if remote_executor is not None:
+            from core.executor.dispatch import execute_remote_terminal_sync
+
+            deadline_ms = int(time.time() * 1000) + int(
+                effective_timeout if effective_timeout is not None else _EXEC_TIMEOUT
+            ) * 1000
+            return execute_remote_terminal_sync(
+                remote_executor,
+                chat_id = thread_id or session_id or "",
+                command = str(arguments.get("command", "")),
+                deadline_ms = deadline_ms,
+                approved = host_access_approved,
+                cancel_event = cancel_event,
+                timeout_s = (
+                    float(effective_timeout)
+                    if effective_timeout is not None
+                    else None
+                ),
+                on_output = output_callback,
+            )
         with _session_in_flight(session_id):
             return _bash_exec(
                 arguments.get("command", ""),

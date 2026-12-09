@@ -46109,6 +46109,12 @@ class LlamaCppBackend:
                 preserve_thinking, messages, enable_thinking, reasoning_effort
             )
         messages = self._without_promoted_thought_echo(messages, preserve_thinking)
+        # The node this chat's terminal tool runs on, resolved once per
+        # generation and pinned for it: a target change mid-run applies to
+        # the next run, never to the one already going.
+        from core.executor.remote_run import resolve_chat_executor
+
+        remote_executor = resolve_chat_executor(thread_id)
         from core.inference.tool_stream_exec import (
             accepts_kwarg,
             accepts_output_callback,
@@ -48666,6 +48672,7 @@ class LlamaCppBackend:
                         session_id = session_id,
                         thread_id = thread_id,
                         python_analyses = python_analyses,
+                        remote_executor = remote_executor,
                     )
                     needs_confirm = needs_confirm or image_share is not None
                     strict_isolation = requires_os_isolation(
@@ -49019,6 +49026,10 @@ class LlamaCppBackend:
                                 kwargs["conversation_branch"] = _extend_live_branch(conversation)
                             if _approved and accepts_kwarg(execute_tool, "host_access_approved"):
                                 kwargs["host_access_approved"] = True
+                            if remote_executor is not None and accepts_kwarg(
+                                execute_tool, "remote_executor"
+                            ):
+                                kwargs["remote_executor"] = remote_executor
                             # Exact count with the catalogue, recomputed on every search: a cached count misses the loop's new exchanges; the offset is only the fallback.
                             if self._effective_context_length:
                                 _exact_prompt_tokens: Optional[int] = None
