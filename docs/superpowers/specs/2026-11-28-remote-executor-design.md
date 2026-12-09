@@ -1,7 +1,11 @@
 # Remote executor — design
 
 **Date:** 2026-11-28
-**Status:** proposed; not approved, not implemented
+**Status:** approved for the slice-by-slice build program. Slice 1 (role and
+node identity, machine registry, per-chat target) and slice 2 (authenticated
+transport) are implemented; terminal, tiers, audit, files, durable runs and
+the failure matrix are still to come. The design doc's original "not approved"
+line is superseded by the build program.
 **Builds on:** `2026-11-26-desktop-remote-pairing-design.md` (pairing, profiles,
 verified hub origins, plain-chat boundary) and the mesh node inventory.
 
@@ -409,6 +413,45 @@ sequence-numbered event: `message.added`, `run.started`, `run.delta`,
 - Whether a chat without a project gets the node's default folder (proposal: yes,
   and it says so in the composer).
 
+## Transport decision (decided 2026-12-08, slice 2)
+
+**WebSocket, node-initiated, one node ↔ one hub, one connection.**
+
+- Server: a Starlette/FastAPI WebSocket route on the hub
+  (`/api/executor/channel`); uvicorn already serves WebSockets in production.
+  Client: the `websockets` package, already a declared dependency
+  (`requirements/studio.txt`) and already used by the realtime-speech path.
+  No new dependency.
+- Why not long-poll: the hub must *push* `tool_request` to the node
+  asynchronously. Long-poll emulates push with held requests, a pending queue
+  and 30–60 s reconnect churn, and still needs the same auth and replay
+  machinery. A WebSocket is one held connection, true server push, and a
+  natural heartbeat. Cost: the WebSocket upgrade must pass through the
+  user-managed tunnel (Tailscale and cloudflared both pass it), and the hub
+  keeps an in-memory connection registry keyed by install id.
+- Auth: the first frame is a signed `hello` (install id, protocol version,
+  timestamp, nonce, capabilities), signed with the node's Ed25519 key over
+  canonical JSON and verified against the key pinned at pairing. The hub
+  refuses an unknown node, a revoked grant, a disabled executor switch, a
+  protocol version other than 1, a timestamp outside ±5 minutes, or a reused
+  nonce. Only after the hello is accepted is the connection registered.
+- Heartbeat: the node sends `heartbeat` every 30 s; the hub replies
+  `heartbeat_ack` and updates `last_seen`. Three missed intervals (90 s)
+  close the channel. The heartbeat is the primary liveness signal; the
+  60-minute staleness window in target resolution stays as a fallback.
+- Reconnect: the node reconnects with exponential backoff, 1 s doubling to a
+  30 s cap with jitter, only while the executor switch is on and the grant is
+  unrevoked. Every reconnect re-authenticates with a fresh signed hello and a
+  new nonce, so a dropped connection never resumes an old session. A version
+  mismatch is fatal: the node stops reconnecting instead of retrying forever.
+- Envelope: every frame is JSON with a `type`. `tool_request` carries
+  request id, chat id, tool, arguments, deadline and working folder. The node
+  acknowledges receipt (`tool_ack`) and then answers terminally
+  (`tool_reject` with a reason, or `tool_result` once the terminal slice
+  lands). A repeated request id is acknowledged but not re-processed.
+  Malformed JSON or an unknown type gets an `error` frame; it does not kill
+  the channel.
+
 ## Decisions taken (proposed, for approval)
 
 - One target per chat. Running the same action on two machines at once is not
@@ -443,5 +486,5 @@ which Full access gives up by definition.
 
 ## Approval
 
-Not approved. Nothing is implemented until the user approves this document and a
-plan is written from it.
+Approved for the slice-by-slice build program (2026-12-08). Slices 1 and 2
+are implemented; the remaining slices follow the same program.
