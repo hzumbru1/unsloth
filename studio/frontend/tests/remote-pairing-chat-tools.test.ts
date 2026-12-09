@@ -52,7 +52,11 @@ const REMOTE: Target = {
 const LOCAL: Target = { kind: "local", port: 8888 };
 
 /** The guard and its field list, loaded from the shipped module without its import graph. */
-function loadRemotePolicy(): (payload: Payload, target: Target) => Payload {
+function loadRemotePolicy(): (
+  payload: Payload,
+  target: Target,
+  executor?: string | null,
+) => Payload {
   const start = ADAPTER.indexOf("const REMOTE_CHAT_EXECUTION_FIELDS");
   assert.ok(start >= 0, "the remote execution field list is no longer in chat-adapter.ts");
   const end = ADAPTER.indexOf("\nconst skillsForTools", start);
@@ -69,7 +73,11 @@ function loadRemotePolicy(): (payload: Payload, target: Target) => Payload {
   new Function("exports", outputText)(loaded);
   const policy = loaded.applyRemoteChatToolPolicy;
   assert.equal(typeof policy, "function");
-  return policy as (payload: Payload, target: Target) => Payload;
+  return policy as (
+    payload: Payload,
+    target: Target,
+    executor?: string | null,
+  ) => Payload;
 }
 
 const applyRemoteChatToolPolicy = loadRemotePolicy();
@@ -365,6 +373,83 @@ test("the common payload boundary applies the remote guard to every built body",
   );
 });
 
+test("a remote chat pinned to a node keeps only the terminal tool", () => {
+  const executor = "a".repeat(64);
+  for (const [name, payload] of BRANCHES) {
+    const guarded = applyRemoteChatToolPolicy(payload, REMOTE, executor);
+    assert.equal(guarded.enable_tools, true, `${name}: enable_tools`);
+    assert.deepEqual(
+      guarded.enabled_tools,
+      ["terminal"],
+      `${name}: enabled_tools is not exactly the terminal`,
+    );
+    // The timeout survives (the node run needs its bound); every other
+    // execution field is still stripped.
+    for (const field of EXECUTION_FIELDS) {
+      if (field === "enabled_tools" || field === "tool_call_timeout") {
+        continue;
+      }
+      assert.equal(
+        Object.hasOwn(guarded, field),
+        false,
+        `${name}: ${field} survived the remote guard`,
+      );
+    }
+    const serialized = JSON.stringify(guarded);
+    for (const tool of [
+      "python",
+      "edit_file",
+      "view_image",
+      "web_search",
+      "web_fetch",
+      "code_execution",
+      "image_generation",
+      "browser_",
+      "computer_",
+      "search_knowledge_base",
+      "read_skill",
+    ]) {
+      assert.equal(
+        serialized.includes(tool),
+        false,
+        `${name}: ${tool} still appears in the payload`,
+      );
+    }
+    // Provider-hosted code execution stays disabled with a target too.
+    assert.equal(
+      Object.hasOwn(guarded, "openai_code_exec_container_id"),
+      false,
+      `${name}: provider code execution survived`,
+    );
+    assert.equal(
+      Object.hasOwn(guarded, "anthropic_code_exec_container_id"),
+      false,
+      `${name}: provider code execution survived`,
+    );
+  }
+});
+
+test("a remote chat with no target is still plain chat", () => {
+  for (const [name, payload] of BRANCHES) {
+    const guarded = applyRemoteChatToolPolicy(payload, REMOTE, null);
+    assert.equal(guarded.enable_tools, false, `${name}: enable_tools`);
+    for (const field of EXECUTION_FIELDS) {
+      assert.equal(
+        Object.hasOwn(guarded, field),
+        false,
+        `${name}: ${field} survived the remote guard`,
+      );
+    }
+  }
+});
+
+test("local mode payloads are returned untouched even with a target", () => {
+  for (const [name, payload] of BRANCHES) {
+    const guarded = applyRemoteChatToolPolicy(payload, LOCAL, "a".repeat(64));
+    assert.equal(guarded, payload, `${name}: local payload was rebuilt`);
+  }
+});
+
 test("a target switch during deferred payload construction re-guards both sends", () => {
   // Both send sites re-apply the guard to the current target immediately before sending.
   const durableAt = ADAPTER.indexOf("createChatGenerationRunUntilAbort(");
@@ -378,14 +463,14 @@ test("a target switch during deferred payload construction re-guards both sends"
   );
   assert.match(
     durableWindow,
-    /applyRemoteChatToolPolicy\(\s*requestPayload,\s*getApiTarget\(\),?\s*\)/,
+    /applyRemoteChatToolPolicy\(\s*requestPayload,\s*getApiTarget\(\),\s*await resolveSendExecutor\(resolvedThreadId\),?\s*\)/,
     "the durable send does not re-guard the payload for the current target",
   );
 
   const legacyWindow = ADAPTER.slice(Math.max(0, legacyAt - 500), legacyAt);
   assert.match(
     legacyWindow,
-    /applyRemoteChatToolPolicy\(\s*requestPayload,\s*getApiTarget\(\),?\s*\)/,
+    /applyRemoteChatToolPolicy\(\s*requestPayload,\s*getApiTarget\(\),\s*await resolveSendExecutor\(resolvedThreadId\),?\s*\)/,
     "the legacy stream does not re-guard the payload for the current target",
   );
 

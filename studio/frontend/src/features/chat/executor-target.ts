@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
+import { useSyncExternalStore } from "react";
+
 /**
  * Per-chat executor target: which paired machine a chat's execution runs on,
  * or null for plain chat. This module is the plain controller (no React), so
@@ -186,6 +188,65 @@ export function executorTargetBlockedError(
   return (
     `${name} is unavailable (${REASON_LABELS[reason]}). ` +
     "This chat will not run anywhere else until you pick a working target or switch back to plain chat."
+  );
+}
+
+/**
+ * The current chat's executor target, shared outside React: the send path
+ * and the composer read it from here, and the target bar publishes it.
+ * The value is the thread's stored target (or null for plain chat); the
+ * label is the display name the bar resolved for it. Publishing is
+ * idempotent: the bar calls it on every state change, and only a real
+ * change notifies subscribers. The thread id is carried so a reader can
+ * tell a stale publication (from the previous thread) from the current
+ * one and fall back to the stored thread record instead.
+ */
+export interface CurrentExecutorTarget {
+  threadId: string | null;
+  executor: string | null;
+  label: string | null;
+}
+
+let currentExecutorTarget: CurrentExecutorTarget = {
+  threadId: null,
+  executor: null,
+  label: null,
+};
+const currentExecutorTargetListeners = new Set<() => void>();
+
+export function getCurrentExecutorTarget(): CurrentExecutorTarget {
+  return { ...currentExecutorTarget };
+}
+
+export function publishExecutorTarget(
+  threadId: string | null,
+  executor: string | null,
+  label: string | null,
+): void {
+  if (
+    currentExecutorTarget.threadId === threadId &&
+    currentExecutorTarget.executor === executor &&
+    currentExecutorTarget.label === label
+  ) {
+    return;
+  }
+  currentExecutorTarget = { threadId, executor, label };
+  for (const listener of [...currentExecutorTargetListeners]) listener();
+}
+
+export function subscribeExecutorTarget(listener: () => void): () => void {
+  currentExecutorTargetListeners.add(listener);
+  return () => {
+    currentExecutorTargetListeners.delete(listener);
+  };
+}
+
+/** React view of the published target, for the composer and the notice. */
+export function useRemoteExecutorTarget(): CurrentExecutorTarget {
+  return useSyncExternalStore(
+    subscribeExecutorTarget,
+    getCurrentExecutorTarget,
+    getCurrentExecutorTarget,
   );
 }
 

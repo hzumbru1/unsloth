@@ -10,6 +10,8 @@ import { Button } from "@/components/ui/button";
 export const REMOTE_PLAIN_CHAT_TITLE = "Plain chat on this hub";
 export const REMOTE_PLAIN_CHAT_DETAIL =
   "The hub runs the model chat. Tools, files, MCP, web search, and computer use stay on this computer and are disabled here until the executor ships.";
+export const REMOTE_PLAIN_CHAT_EXECUTOR_DETAIL =
+  "The hub runs the model chat. Only the terminal tool runs, on the target below — files, MCP, web search, and computer use stay on this computer and are disabled here.";
 export const REMOTE_PLAIN_CHAT_LOCAL_ACTION = "Use this computer";
 
 /**
@@ -18,9 +20,12 @@ export const REMOTE_PLAIN_CHAT_LOCAL_ACTION = "Use this computer";
  */
 export function RemotePlainChatNotice({
   remotePlainChat,
+  executorLabel,
   onUseLocal,
 }: {
   remotePlainChat: boolean;
+  /** The pinned target's display label; when set, the terminal runs on it. */
+  executorLabel?: string | null;
   onUseLocal?: () => void;
 }): ReactElement | null {
   if (!remotePlainChat) return null;
@@ -36,9 +41,15 @@ export function RemotePlainChatNotice({
         className="size-4 shrink-0"
       />
       <div className="min-w-0 flex-1">
-        <p className="font-medium">{REMOTE_PLAIN_CHAT_TITLE}</p>
+        <p className="font-medium">
+          {executorLabel
+            ? `Terminal runs on ${executorLabel}`
+            : REMOTE_PLAIN_CHAT_TITLE}
+        </p>
         <p className="text-amber-700/90 dark:text-amber-300/80">
-          {REMOTE_PLAIN_CHAT_DETAIL}
+          {executorLabel
+            ? REMOTE_PLAIN_CHAT_EXECUTOR_DETAIL
+            : REMOTE_PLAIN_CHAT_DETAIL}
         </p>
       </div>
       {onUseLocal ? (

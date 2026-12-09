@@ -563,6 +563,7 @@ import { useComposerPillFit } from "@/hooks/use-composer-pill-fit";
 import { useRemotePlainChat } from "@/features/chat/remote-plain-chat";
 import { RemotePlainChatNotice } from "@/features/chat/remote-plain-chat-notice";
 import { ExecutorTargetBar } from "@/features/chat/executor-target-bar";
+import { useRemoteExecutorTarget } from "@/features/chat/executor-target";
 import { useIsMobile } from "@/hooks/use-mobile";
 import {
   COMPOSER_MIN_ROWS,
@@ -3211,6 +3212,7 @@ const Composer: FC<{
     (s) => s.setImageToolsEnabled,
   );
   const remotePlainChat = useRemotePlainChat();
+  const remoteExecutorTarget = useRemoteExecutorTarget();
   const toolsEnabled = useChatRuntimeStore((s) => s.toolsEnabled);
 
   const supportsTools = useChatRuntimeStore((s) => s.supportsTools);
@@ -6457,6 +6459,7 @@ const Composer: FC<{
       {remotePlainChat ? (
         <RemotePlainChatNotice
           remotePlainChat={remotePlainChat}
+          executorLabel={remoteExecutorTarget.label}
           onUseLocal={requestLocalConnection}
         />
       ) : null}
@@ -6478,10 +6481,17 @@ const Composer: FC<{
           {!isDictating ? (
             <fieldset
               className="contents"
-              disabled={remotePlainChat}
-              data-remote-plain-chat={remotePlainChat ? "true" : undefined}
+              // A pinned target re-enables the Tools pill (its own disabled
+              // logic keys on the target); the other pills stay disabled in
+              // remote mode through their own checks.
+              disabled={remotePlainChat && !remoteExecutorTarget.executor}
+              data-remote-plain-chat={
+                remotePlainChat && !remoteExecutorTarget.executor
+                  ? "true"
+                  : undefined
+              }
               aria-label={
-                remotePlainChat
+                remotePlainChat && !remoteExecutorTarget.executor
                   ? "Execution tools disabled while this hub is in plain chat mode"
                   : undefined
               }
@@ -6987,6 +6997,7 @@ const WebSearchToggle: FC = () => {
 
 const CodeToolsToggle: FC = () => {
   const remotePlainChat = useRemotePlainChat();
+  const remoteExecutorTarget = useRemoteExecutorTarget();
   const modelLoaded = useChatRuntimeStore(
     (s) => !!s.params.checkpoint && !s.modelLoading,
   );
@@ -6997,8 +7008,11 @@ const CodeToolsToggle: FC = () => {
   );
   const codeToolsEnabled = useChatRuntimeStore(codeToolsOn);
   const setCodeToolsEnabled = useChatRuntimeStore((s) => s.setCodeToolsEnabled);
+  // A pinned executor target re-enables the pill: only the terminal tool
+  // runs, on that node. Every other remote pill stays disabled.
   const disabled =
-    remotePlainChat || (modelLoaded && !(supportsTools || supportsBuiltinCodeExecution));
+    (remotePlainChat && !remoteExecutorTarget.executor) ||
+    (modelLoaded && !(supportsTools || supportsBuiltinCodeExecution));
 
   return (
     <button
@@ -7208,6 +7222,7 @@ const ComposerToolsMenu: FC<{
   const t = useT();
   const navigate = useNavigate();
   const remotePlainChat = useRemotePlainChat();
+  const remoteExecutorTarget = useRemoteExecutorTarget();
   const toolsEnabled = useChatRuntimeStore((s) => s.toolsEnabled);
   const setToolsEnabled = useChatRuntimeStore((s) => s.setToolsEnabled);
   const codeToolsEnabled = useChatRuntimeStore(codeToolsOn);
@@ -7264,7 +7279,7 @@ const ComposerToolsMenu: FC<{
     remotePlainChat ||
     (modelLoaded && !(supportsTools || supportsBuiltinWebSearch));
   const codeDisabled =
-    remotePlainChat ||
+    (remotePlainChat && !remoteExecutorTarget.executor) ||
     (modelLoaded && !(supportsTools || supportsBuiltinCodeExecution));
   const imageDisabled = remotePlainChat || !modelLoaded;
   const mcpDisabled = remotePlainChat || (modelLoaded && !supportsTools);

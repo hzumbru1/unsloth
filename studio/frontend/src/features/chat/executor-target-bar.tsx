@@ -11,6 +11,7 @@ import {
   executorTargetLabel,
   executorTargetReason,
   lastSeenLabel,
+  publishExecutorTarget,
   type ExecutorTargetController,
   type ExecutorTargetState,
 } from "./executor-target";
@@ -53,6 +54,19 @@ export function ExecutorTargetBar({
     // Tell this machine's hub-side record we are here; best effort, never blocking.
     void controller.refreshStatus();
   }, [controller, remotePlainChat]);
+
+  // Publish the thread's target for the send path and the composer: the
+  // bar is the one place that knows the stored target and its label.
+  useEffect(() => {
+    if (!remotePlainChat) return;
+    publishExecutorTarget(
+      state.threadId,
+      state.executor,
+      state.executor === null
+        ? null
+        : executorTargetLabel(state.executor, state.nodes),
+    );
+  }, [remotePlainChat, state.executor, state.nodes, state.threadId]);
 
   if (!remotePlainChat) return null;
   return (

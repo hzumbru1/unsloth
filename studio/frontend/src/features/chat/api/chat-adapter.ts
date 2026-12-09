@@ -66,6 +66,7 @@ import { resolveSpeculativeType } from "@/lib/speculative-modes";
 import type { ApiTarget } from "@/lib/api-target";
 
 import { getSkillsSnapshot, settleSkillsForText } from "./skills-api";
+import { getCurrentExecutorTarget } from "../executor-target";
 
 /**
  * Requests that can execute code, touch files, or use a tool loop. Remote mode is plain
@@ -97,20 +98,55 @@ const REMOTE_CHAT_EXECUTION_FIELDS = [
 /**
  * The common outgoing-payload guard: local mode is returned untouched, remote mode loses
  * every execution-capable field while keeping model, messages, and stream settings.
+ * A remote chat pinned to a paired node keeps only the terminal tool: its
+ * execution happens on the node, never on this client or the hub, so the
+ * terminal stays on and everything else is still stripped. Provider-hosted
+ * code execution stays disabled either way.
  */
 export function applyRemoteChatToolPolicy<T>(
   payload: T,
   target: ApiTarget | null | undefined,
+  executor?: string | null,
 ): T {
   if (!target || target.kind !== "remote") return payload;
   const guarded: Record<string, unknown> = {
     ...(payload as Record<string, unknown>),
-    enable_tools: false,
   };
+  if (executor) {
+    guarded.enable_tools = true;
+    guarded.enabled_tools = ["terminal"];
+  } else {
+    guarded.enable_tools = false;
+  }
   for (const field of REMOTE_CHAT_EXECUTION_FIELDS) {
+    if (executor && (field === "enabled_tools" || field === "tool_call_timeout")) {
+      continue;
+    }
     delete guarded[field];
   }
   return guarded as T;
+}
+
+/**
+ * The executor target this send runs on: the target bar publishes the
+ * thread's stored target (fresh, including a switch just made in the
+ * picker); when the publication is for another thread or has not happened
+ * yet, the stored thread record is the fallback. Null is plain chat.
+ */
+async function resolveSendExecutor(
+  threadId: string | null | undefined,
+): Promise<string | null> {
+  const published = getCurrentExecutorTarget();
+  if (published.executor && (!threadId || published.threadId === threadId)) {
+    return published.executor;
+  }
+  if (!threadId) return null;
+  try {
+    const thread = await getStoredChatThread(threadId);
+    return thread?.executor ?? null;
+  } catch {
+    return null;
+  }
 }
 
 const skillsForTools = () =>
@@ -7579,11 +7615,13 @@ export function createOpenAIStreamAdapter(
               requestPayload = applyRemoteChatToolPolicy(
                 await buildRequestPayload(retriedWithRefreshedKey),
                 getApiTarget(),
+                await resolveSendExecutor(resolvedThreadId),
               );
               if (mcpImage) {
                 requestPayload = applyRemoteChatToolPolicy(
                   { ...requestPayload, mcp_image: mcpImage },
                   getApiTarget(),
+                  await resolveSendExecutor(resolvedThreadId),
                 );
               }
             } catch (error) {
@@ -7627,6 +7665,7 @@ export function createOpenAIStreamAdapter(
                     const durablePayload = applyRemoteChatToolPolicy(
                       requestPayload,
                       getApiTarget(),
+                      await resolveSendExecutor(resolvedThreadId),
                     );
                     generationRun = await createChatGenerationRunUntilAbort(
                       {
@@ -7741,6 +7780,7 @@ export function createOpenAIStreamAdapter(
             const legacyPayload = applyRemoteChatToolPolicy(
               requestPayload,
               getApiTarget(),
+              await resolveSendExecutor(resolvedThreadId),
             );
             const sourceStream =
               generationDecision === "durable"
