@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { authFetch } from "@/features/auth";
+import { formatTransferBytes } from "@/features/chat/executor-file-transfer";
 import { getApiTarget, subscribeApiTarget } from "@/lib/api-base";
 import type { ApiTarget } from "@/lib/api-target";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
@@ -63,6 +64,8 @@ export interface ExecutorNode {
   max_runs_per_chat?: number;
   /** How many tool requests one chat may dispatch to this node per minute. */
   chat_requests_per_minute?: number;
+  /** The hub's cap on a single file moved to or from this node, in bytes. */
+  max_transfer_bytes?: number;
 }
 
 /** One row of the hub's (or this node's) executor audit log. */
@@ -598,6 +601,9 @@ export function ExecutorMachinePanelView({
                               : ""}
                             {typeof node.max_runs_per_chat === "number"
                               ? ` · At most ${node.max_runs_per_chat} per chat`
+                              : ""}
+                            {typeof node.max_transfer_bytes === "number"
+                              ? ` · Files up to ${formatTransferBytes(node.max_transfer_bytes)}`
                               : ""}
                           </span>
                         </div>

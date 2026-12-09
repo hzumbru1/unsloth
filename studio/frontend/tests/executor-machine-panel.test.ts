@@ -14,6 +14,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import * as jsxRuntime from "react/jsx-runtime";
 
 import { loadWithStubs } from "./helpers/module-stubs.ts";
+import { formatTransferBytes } from "../src/features/chat/executor-file-transfer.ts";
 
 type ApiTarget =
   | { kind: "local"; port: number }
@@ -169,6 +170,9 @@ function loadPanel(target: ApiTarget | (() => ApiTarget) = LOCAL): LoadedPanel {
     "@/components/ui/label": {
       Label: (props: { children?: unknown }) =>
         createElement("span", null, props.children as never),
+    },
+    "@/features/chat/executor-file-transfer": {
+      formatTransferBytes,
     },
   });
   return Object.assign(panel, { subscriptions, listeners, unsubscribeCalls });
