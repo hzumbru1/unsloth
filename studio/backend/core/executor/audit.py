@@ -43,6 +43,10 @@ EVENT_REJECTED = "rejected"
 EVENT_CHANNEL_CONNECTED = "channel_connected"
 EVENT_CHANNEL_DISCONNECTED = "channel_disconnected"
 EVENT_CHANNEL_REFUSED = "channel_refused"
+# A node's terminal answer that arrived after the run already settled
+# (timeout, cancel, channel close): audited and discarded, never applied
+# to the settled run.
+EVENT_LATE_RESULT = "late_result"
 EVENT_TIER_CHANGED = "tier_changed"
 EVENT_CEILING_CHANGED = "ceiling_changed"
 EVENT_GRANT_REVOKED = "grant_revoked"

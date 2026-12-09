@@ -94,6 +94,20 @@ class ChatBusyError(Exception):
         self.active = active
 
 
+class DuplicateRequestError(Exception):
+    """This request id was already dispatched; ``existing_status`` is the
+    run it belongs to (``running`` or its terminal outcome). A retry after
+    a dropped acknowledgement is refused with this, never run twice."""
+
+    def __init__(self, request_id: str, existing_status: str):
+        super().__init__(
+            f"Tool request {request_id} was already dispatched "
+            f"(run is {existing_status})."
+        )
+        self.request_id = request_id
+        self.existing_status = existing_status
+
+
 def acquire_run_slot(connection, resolution, chat_id: str) -> None:
     """Claim one run slot on a node for one chat, or raise.
 
@@ -172,6 +186,26 @@ def check_hub_tier(
         raise TierDeniedError(reason, detail)
 
 
+def _channel_close_reason(node_install_id: str) -> str:
+    """Why a channel that just closed ended the run: ``revoked`` when the
+    grant was cut while the run was in flight, ``channel_closed``
+    otherwise. A revoke that lands mid-run closes the run as revoked,
+    not as a generic channel drop. Never raises."""
+    try:
+        from core.executor import grants_db
+
+        for node in grants_db.list_paired_nodes():
+            if node["node_install_id"] == node_install_id:
+                return (
+                    "revoked"
+                    if node.get("revoked_at") is not None
+                    else "channel_closed"
+                )
+    except Exception:  # noqa: BLE001 -- a missing grant store means channel_closed
+        pass
+    return "channel_closed"
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -236,8 +270,9 @@ async def dispatch_tool_request(
     Returns the node's terminal answer (``tool_result`` or ``tool_reject``
     as a dict). Raises ``TargetUnavailableError`` when the node cannot be
     used, ``ValueError`` for a deadline already past, ``ConnectionError``
-    when the channel closes mid-request, and ``TimeoutError`` when the node
-    never answers by the deadline plus grace.
+    when the channel closes mid-request, ``TimeoutError`` when the node
+    never answers by the deadline plus grace, and
+    ``DuplicateRequestError`` when the request id was already dispatched.
 
     Every decision lands in the audit log: the dispatch, a refusal
     (tier, node busy, chat busy, rate limit, unreachable), progress
@@ -259,6 +294,27 @@ async def dispatch_tool_request(
             detail = f"Executor target is {resolution.reason}.",
         )
         raise TargetUnavailableError(resolution.reason or "unknown", node_install_id)
+    # A repeated request id is a retry of a dispatch that already happened,
+    # not a new run: refuse it visibly instead of running the command
+    # twice. The create_run check below is the atomic backstop for two
+    # dispatches that pass this read together.
+    if request_id is not None:
+        existing = runs.get_run(request_id)
+        if existing is not None:
+            audit.record_event(
+                audit.EVENT_TOOL_REQUEST,
+                node_install_id = node_install_id,
+                chat_id = chat_id,
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "refused",
+                reason = "duplicate_request",
+                detail = (
+                    "This tool request was already dispatched; its run is "
+                    f"{existing['status']}."
+                ),
+            )
+            raise DuplicateRequestError(request_id, existing["status"])
     connection = registry.get(node_install_id)
     if connection is None or connection.websocket is None:
         audit.record_event(
@@ -365,7 +421,10 @@ async def dispatch_tool_request(
     # The durable run record: created once the dispatch is past every
     # gate, so every run the node is asked to run has a record to
     # reattach to — and a refused dispatch never leaves one behind.
-    runs.create_run(
+    # The insert is the atomic serialization point for two dispatches
+    # with the same request id that passed the early read together: the
+    # loser gives its slot back and refuses as a duplicate.
+    if not runs.create_run(
         request_id = request_id,
         chat_id = chat_id,
         node_install_id = node_install_id,
@@ -373,7 +432,26 @@ async def dispatch_tool_request(
         command = str((args or {}).get("command") or "") if tool == "terminal" else "",
         working_folder = working_folder,
         approved = approved,
-    )
+    ):
+        existing = runs.get_run(request_id)
+        if existing is not None:
+            release_run_slot(connection, chat_id)
+            audit.record_event(
+                audit.EVENT_TOOL_REQUEST,
+                node_install_id = node_install_id,
+                chat_id = chat_id,
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "refused",
+                reason = "duplicate_request",
+                detail = (
+                    "This tool request was already dispatched; its run is "
+                    f"{existing['status']}."
+                ),
+            )
+            raise DuplicateRequestError(request_id, existing["status"])
+        # The record could not be written at all (not a duplicate): the
+        # dispatch carries on, as before — the record must never break it.
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     connection.pending[request_id] = future
@@ -427,7 +505,9 @@ async def dispatch_tool_request(
         except Exception:
             # The envelope never went out: the channel died between the
             # checks above and the send. The run ends here, failed, so it
-            # is never left "running" with nothing to answer it.
+            # is never left "running" with nothing to answer it. A grant
+            # revoked in that window names the revoke, not the drop.
+            close_reason = _channel_close_reason(node_install_id)
             audit.record_event(
                 audit.EVENT_FAILED,
                 node_install_id = node_install_id,
@@ -435,11 +515,15 @@ async def dispatch_tool_request(
                 request_id = request_id,
                 actor = ACTOR_OWNER,
                 outcome = "failed",
-                reason = "channel_closed",
-                detail = "The node channel closed before the tool request was sent.",
+                reason = close_reason,
+                detail = (
+                    "The node's grant was revoked before the tool request was sent."
+                    if close_reason == "revoked"
+                    else "The node channel closed before the tool request was sent."
+                ),
             )
             runs.finish_run(
-                request_id, status = runs.STATUS_FAILED, reason = "channel_closed"
+                request_id, status = runs.STATUS_FAILED, reason = close_reason
             )
             raise
         audit.record_event(
@@ -472,6 +556,7 @@ async def dispatch_tool_request(
             )
             raise
         except ConnectionError:
+            close_reason = _channel_close_reason(node_install_id)
             audit.record_event(
                 audit.EVENT_FAILED,
                 node_install_id = node_install_id,
@@ -479,11 +564,15 @@ async def dispatch_tool_request(
                 request_id = request_id,
                 actor = ACTOR_OWNER,
                 outcome = "failed",
-                reason = "channel_closed",
-                detail = "The node channel closed during the tool request.",
+                reason = close_reason,
+                detail = (
+                    "The node's grant was revoked during the tool request."
+                    if close_reason == "revoked"
+                    else "The node channel closed during the tool request."
+                ),
             )
             runs.finish_run(
-                request_id, status = runs.STATUS_FAILED, reason = "channel_closed"
+                request_id, status = runs.STATUS_FAILED, reason = close_reason
             )
             raise
         _record_terminal_outcome(
@@ -539,12 +628,18 @@ def _record_terminal_outcome(
     else:
         event, result = audit.EVENT_FAILED, "failed"
         run_status = runs.STATUS_FAILED
-        run_reason = "timed_out" if outcome.get("timed_out") else "error"
+        # One name for a timeout, whichever side observed it: the node
+        # killing the run at its deadline and the hub giving up waiting
+        # both close the run as failed/timeout.
+        run_reason = "timeout" if outcome.get("timed_out") else "error"
     detail = f"Exit code {outcome.get('exit_code')}."
     if outcome.get("duration_ms") is not None:
         detail += f" Duration {outcome.get('duration_ms')} ms."
     if outcome.get("timed_out"):
         detail += " The command timed out."
+    # The audit row carries the same named reason as the run record
+    # (timeout, error, cancelled) — a terminal outcome must be visible
+    # in the log with its reason, not just as a bare "failed".
     audit.record_event(
         event,
         node_install_id = node_install_id,
@@ -552,6 +647,7 @@ def _record_terminal_outcome(
         request_id = request_id,
         actor = ACTOR_OWNER,
         outcome = result,
+        reason = run_reason,
         detail = detail,
     )
     runs.finish_run(
@@ -766,6 +862,11 @@ def execute_remote_terminal_sync(
                 f"{display_name} (limit {exc.limit} per minute). "
                 f"Retry after {exc.retry_after_ms} ms."
             )
+        except DuplicateRequestError as exc:
+            return (
+                f"Error: this terminal call was already dispatched "
+                f"(run is {exc.existing_status}); it will not run twice."
+            )
         except ValueError as exc:
             return f"Error: {exc}"
         except ConnectionError:
@@ -814,6 +915,7 @@ __all__ = [
     "TOOL_RESULT_GRACE_S",
     "ACTOR_OWNER",
     "ChatBusyError",
+    "DuplicateRequestError",
     "NodeBusyError",
     "TierDeniedError",
     "acquire_run_slot",
