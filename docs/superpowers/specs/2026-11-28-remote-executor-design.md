@@ -5,9 +5,10 @@
 node identity, machine registry, per-chat target), slice 2 (authenticated
 transport), slice 3 (terminal tool: node execution with folder checks,
 destructive approval bound to the request id, channel autostart), slice 4
-(permission tiers, node jail, per-node run ceiling) and slice 5 (audit log
-and per-chat fairness limits) are implemented; files, durable runs and the
-failure matrix are still to come. The design
+(permission tiers, node jail, per-node run ceiling), slice 5 (audit log
+and per-chat fairness limits) and slice 6 (files between machines:
+chunked transfer with hashes, resume and caps) are implemented; durable
+runs and the failure matrix are still to come. The design
 doc's original "not approved" line is superseded by the build program.
 Terminal execution reuses Studio's local tool runtime classifiers and shell
 selection on the node, and runs inside the node jail (a static confinement
@@ -474,15 +475,60 @@ sequence-numbered event: `message.added`, `run.started`, `run.delta`,
   confirmation. This is what makes approving from either device work.
 - Presence ("also open on Mac") is optional polish, not required for correctness.
 
-### Files between machines
+### Files between machines (built, slice 6, 2026-12-09)
 
-- Upload: the client sends the file to the hub (the existing upload path), the
-  hub streams it to the node over the channel in chunks with a content hash, into
-  the chat's project folder.
-- Download: node → hub → client, same chunking.
-- Paths are resolved on the node; a transfer cannot escape the project folder.
-  Transfers resume after a reconnect and are rejected if the hash does not match.
-- Size caps and a visible progress row in the chat, like any other tool result.
+- Chunked transfer hub↔node over the authenticated channel, in 256 KiB
+  chunks, each with its own SHA-256 and one SHA-256 for the whole file.
+  The hub offers a manifest first (`file_upload_start` /
+  `file_download_start`: path, size, whole-file hash, chunk hashes);
+  chunks flow one ack at a time (`file_chunk` / `file_chunk_ack`), a
+  chunk whose hash does not match is answered `file_chunk_error` and
+  resent once, and the file is put in place (upload) or counted complete
+  (download) only when the whole-file hash matches.
+- Resume after a reconnect: the node keeps a partial file
+  (`<dest>.partial`) and a manifest (`<dest>.partial.json`) naming the
+  expected size, hash and chunk hashes. A new transfer for the same path,
+  size and hash verifies the partial's chunks against the manifest and
+  reports the verified leading bytes; the hub sends only the rest. The
+  manifest is advisory — verification is authoritative — so a lying
+  manifest or a partial written past its end is corrected, never
+  trusted. A cancelled or failed transfer keeps its partial; a retry
+  resumes from the good prefix.
+- Size caps: **100 MiB per file by default, 1 GiB maximum**, enforced on
+  both sides — the hub's per-node cap (grant row, owner-settable via
+  `PUT /api/executor/nodes/{id}/limits`, `max_transfer_bytes`) and the
+  node's own cap (node policy file, owner-settable via
+  `PUT /api/executor/limits`). The smaller cap wins; the hub refuses an
+  upload past its cap before spooling finishes (HTTP 413), and the node
+  refuses on receipt (`transfer_too_large`). The hub spools uploads and
+  downloads to disk under its executor share, never holding a whole file
+  in memory.
+- Paths resolve on the node inside the chat's working folder only, with
+  the same realpath + allowed-roots discipline as the terminal slice;
+  an absolute path, a `..` escape, or a symlink in any component that
+  points out is refused visibly (`bad_path`) before any byte moves.
+- Tier and ceiling: a transfer holds a run slot exactly like a terminal
+  run, so the node's ceiling and the per-chat cap count it
+  (`node_busy`, `chat_busy`). An upload is a write: the restricted tier
+  runs it only with an explicit approval bound to the transfer, like a
+  restricted write; a download is a read inside the folder and is
+  allowed in every tier. Transfers do not consume the per-minute
+  dispatch rate budget — they are user-initiated file moves, not model
+  tool calls, and the rate limiter exists to cut off runaway model loops.
+- Visible progress and audit: the chat shows a progress row under the
+  target bar (started, percent and bytes, completed/failed/cancelled,
+  with the named reason on failure), driven by the hub's live transfer
+  status (`GET /api/executor/transfers/{id}`, polled while active) and
+  cancellable (`POST /api/executor/transfers/{id}/cancel`). Every
+  transfer is an audit row on both sides (start, completion, failure,
+  cancellation, progress at each quarter) with path, size and hashes —
+  never file contents.
+- Deviation from the doc's sketch, recorded: the client→hub leg is a
+  hub REST endpoint (`POST /nodes/{id}/files/upload`, multipart;
+  `POST /nodes/{id}/files/download`, returning the bytes) driven from
+  the chat's file-transfer row, not an automatic forward of composer
+  attachments. Model-invoked file tools are not part of this slice:
+  transfers are user-initiated from the chat UI.
 
 ### Projects
 
@@ -527,7 +573,12 @@ sequence-numbered event: `message.added`, `run.started`, `run.delta`,
 6. **Durable runs** — reattach, replay, notify on completion, interrupted-run
    handling after a hub restart.
 7. **Files between machines** — chunked transfer with hashes, resume, caps,
-   progress.
+   progress. Implemented as build-program slice 6 (2026-12-09), ahead of
+   durable runs: 256 KiB chunks with per-chunk and whole-file SHA-256,
+   partial-file resume verified against the manifest, 100 MiB default /
+   1 GiB maximum per-file caps on hub and node, tier and run-ceiling
+   enforcement shared with terminal runs, audit rows, and a progress row
+   in the chat.
 8. **Projects** — folder and instructions, injected into context, shown in the
    chat.
 9. **Per-chat target in the UI** — picker, persistence, "no executor" default,
