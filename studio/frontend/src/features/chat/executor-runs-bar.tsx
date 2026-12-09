@@ -139,7 +139,7 @@ function ExecutorRunRow({
       </div>
       {run.command ? (
         <code className="break-words text-zinc-800 dark:text-zinc-200">
-          $ {run.command}
+          {run.tool === "terminal" ? `$ ${run.command}` : run.command}
         </code>
       ) : null}
       {run.output ? (
