@@ -14,20 +14,28 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
+import os
 import re
 import socket
+import tempfile
 import time
+from pathlib import Path
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from auth import policy
 from auth.authentication import get_current_subject, require_ui_session
 from core.executor import audit, grants_db
+from core.executor import transfers as executor_transfers
 from core.executor.capabilities import EXECUTOR_PROTOCOL_VERSION, node_capabilities
 from core.executor.channel import (
+    FILE_FRAME_TYPES,
     HEARTBEAT_TIMEOUT_S,
     ChannelConnection,
     check_hello,
@@ -38,6 +46,10 @@ from core.executor.dispatch import (
     ACTOR_OWNER,
     ChatBusyError,
     dispatch_tool_request,
+)
+from core.executor.files import (
+    TRANSFER_CHUNK_SIZE,
+    sha256_hex,
 )
 from core.executor.limits import (
     RateLimitError,
@@ -53,10 +65,13 @@ from core.executor.node_channel import (
 from core.executor.tiers import (
     TIERS,
     get_node_max_concurrent_runs,
+    get_node_max_transfer_bytes,
     get_node_tier,
     set_node_max_concurrent_runs,
+    set_node_max_transfer_bytes,
     set_node_tier,
     validate_max_concurrent_runs,
+    validate_max_transfer_bytes,
     validate_tier,
 )
 from core.executor.hub_verify import (
@@ -178,6 +193,8 @@ class NodeLimitsPayload(BaseModel):
     # A missing field leaves that limit as it is.
     max_runs_per_chat: int | None = None
     chat_requests_per_minute: int | None = None
+    # The hub's cap on a single file moved to or from this node, in bytes.
+    max_transfer_bytes: int | None = None
 
 
 class NodeLimitsResponse(BaseModel):
@@ -185,6 +202,7 @@ class NodeLimitsResponse(BaseModel):
     max_concurrent_runs: int
     max_runs_per_chat: int
     chat_requests_per_minute: int
+    max_transfer_bytes: int
 
 
 class AuditEntry(BaseModel):
@@ -206,11 +224,49 @@ class AuditResponse(BaseModel):
 
 
 class LocalLimitsPayload(BaseModel):
-    max_concurrent_runs: int
+    max_concurrent_runs: int | None = None
+    # This node's own cap on a single transferred file, in bytes.
+    max_transfer_bytes: int | None = None
 
 
 class LocalLimitsResponse(BaseModel):
     max_concurrent_runs: int
+    max_transfer_bytes: int
+
+
+class FileTransferResponse(BaseModel):
+    transfer_id: str
+    status: str
+    direction: str
+    path: str
+    size: int | None = None
+    sha256: str | None = None
+
+
+class TransferStatusResponse(BaseModel):
+    transfer_id: str
+    node_install_id: str | None = None
+    chat_id: str | None = None
+    direction: str | None = None
+    path: str | None = None
+    total_size: int | None = None
+    transferred_bytes: int | None = None
+    status: str
+    reason: str | None = None
+    sha256: str | None = None
+    updated_ms: int | None = None
+
+
+class FileDownloadPayload(BaseModel):
+    chat_id: str = Field(..., min_length = 1, max_length = 256)
+    path: str = Field(..., min_length = 1, max_length = 4096)
+    transfer_id: str | None = None
+    working_folder: str | None = Field(default = None, max_length = 4096)
+    approved: bool = False
+
+
+class TransferCancelResponse(BaseModel):
+    cancelled: bool
 
 
 class RevokedResponse(BaseModel):
@@ -401,6 +457,105 @@ def _advertised_tier(capabilities: dict | None) -> str | None:
     return tier if isinstance(tier, str) and tier in TIERS else None
 
 
+def _transfer_spool_dir() -> Path:
+    """Where the hub spools files in transit: under the executor share,
+    so a transfer never holds a whole file in memory."""
+    from utils.paths.storage_roots import studio_root
+
+    path = studio_root() / "share" / "executor" / ".transfer-spool"
+    path.mkdir(parents = True, exist_ok = True)
+    return path
+
+
+def _spool_path() -> Path:
+    """One fresh spool file; the caller deletes it when the transfer ends."""
+    descriptor, name = tempfile.mkstemp(
+        dir = _transfer_spool_dir(), prefix = ".transfer-", suffix = ".bin"
+    )
+    os.close(descriptor)
+    return Path(name)
+
+
+async def _spool_upload(
+    upload: UploadFile, *, cap_bytes: int
+) -> tuple[Path, int, str, list[str]]:
+    """Spool an uploaded file to disk, hashing as it streams.
+
+    Returns ``(spool path, size, whole-file SHA-256, chunk hashes)``.
+    The upload is refused with 413 as soon as it passes the hub's
+    per-node transfer cap, so a huge file never fills the spool. The
+    caller deletes the spool file when the transfer ends.
+    """
+    spool = _spool_path()
+    hasher = hashlib.sha256()
+    size = 0
+    try:
+        with spool.open("wb") as handle:
+            while True:
+                data = await upload.read(64 * 1024)
+                if not data:
+                    break
+                size += len(data)
+                if size > cap_bytes:
+                    raise HTTPException(
+                        status_code = 413,
+                        detail = (
+                            f"The file is over this node's transfer cap of "
+                            f"{cap_bytes} bytes."
+                        ),
+                    )
+                hasher.update(data)
+                handle.write(data)
+    except BaseException:
+        try:
+            spool.unlink()
+        except OSError:
+            pass
+        raise
+    # A second local pass over the spool slices the chunk hashes; the
+    # upload stream itself cannot be trusted to deliver full blocks.
+    hashes: list[str] = []
+    with spool.open("rb") as handle:
+        while True:
+            data = handle.read(TRANSFER_CHUNK_SIZE)
+            if not data:
+                break
+            hashes.append(sha256_hex(data))
+    expected_chunks = (
+        (size + TRANSFER_CHUNK_SIZE - 1) // TRANSFER_CHUNK_SIZE if size else 0
+    )
+    if len(hashes) != expected_chunks:
+        try:
+            spool.unlink()
+        except OSError:
+            pass
+        raise HTTPException(status_code = 500, detail = "The spooled upload is inconsistent.")
+    return spool, size, hasher.hexdigest(), hashes
+
+
+def _transfer_http_error(exc: Exception) -> HTTPException:
+    """A transfer failure as an HTTP error, with the named reason in the detail."""
+    from core.executor.transfers import (
+        TransferCancelledError,
+        TransferFailedError,
+        TransferRefusedError,
+    )
+
+    if isinstance(exc, TransferCancelledError):
+        return HTTPException(status_code = 409, detail = "The transfer was cancelled.")
+    if isinstance(exc, TransferRefusedError):
+        return HTTPException(
+            status_code = 409,
+            detail = f"The transfer was refused ({exc.reason}): {exc.detail}",
+        )
+    if isinstance(exc, TransferFailedError):
+        return HTTPException(
+            status_code = 502,
+            detail = f"The transfer failed ({exc.reason}): {exc.detail}",
+        )
+    return HTTPException(status_code = 502, detail = f"The transfer failed: {exc}")
+
+
 @router.get("/enabled", response_model = EnabledResponse)
 def read_enabled(_current_subject: str = Depends(get_current_subject)):
     """Whether this machine offers itself as an executor; off when never set."""
@@ -560,13 +715,15 @@ def update_node_limits(
     _ui_session: None = Depends(require_ui_session),
 ):
     """Set the hub's limits for one node: the ceiling on simultaneous runs
-    dispatched to it, and the per-chat fairness limits on top.
+    dispatched to it, the per-chat fairness limits on top, and the cap on
+    a single file moved to or from it.
 
     Owner-only. ``max_concurrent_runs`` is 1–8, ``max_runs_per_chat`` 1–8,
-    ``chat_requests_per_minute`` 1–600; a field left out is left as it is.
-    These bound dispatch from this hub; they do not touch the node's own
-    ceiling, and they apply to the next dispatch, never to a run already
-    going. A change is an audit row, so a raised limit is traceable.
+    ``chat_requests_per_minute`` 1–600, ``max_transfer_bytes`` 1–1 GiB; a
+    field left out is left as it is. These bound dispatch from this hub;
+    they do not touch the node's own ceiling or cap, and they apply to
+    the next dispatch, never to a run already going. A change is an audit
+    row, so a raised limit is traceable.
     """
     if not _is_install_id(install_id):
         raise HTTPException(status_code = 404, detail = "Executor node not found.")
@@ -586,6 +743,11 @@ def update_node_limits(
             if payload.chat_requests_per_minute is not None
             else None
         )
+        transfer_cap = (
+            validate_max_transfer_bytes(payload.max_transfer_bytes)
+            if payload.max_transfer_bytes is not None
+            else None
+        )
     except ValueError as exc:
         raise HTTPException(status_code = 400, detail = str(exc)) from exc
     node = next(
@@ -602,6 +764,7 @@ def update_node_limits(
         node.get("max_concurrent_runs"),
         node.get("max_runs_per_chat"),
         node.get("chat_requests_per_minute"),
+        node.get("max_transfer_bytes"),
     )
     if limit is not None and not grants_db.set_paired_node_limit(install_id, limit):
         raise HTTPException(status_code = 404, detail = "Executor node not found.")
@@ -623,10 +786,23 @@ def update_node_limits(
             ),
             node,
         )
+    if transfer_cap is not None and not grants_db.set_paired_node_transfer_limit(
+        install_id, transfer_cap
+    ):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    node = next(
+        (
+            n
+            for n in grants_db.list_paired_nodes()
+            if n["node_install_id"] == install_id
+        ),
+        node,
+    )
     after = (
         node.get("max_concurrent_runs"),
         node.get("max_runs_per_chat"),
         node.get("chat_requests_per_minute"),
+        node.get("max_transfer_bytes"),
     )
     if before != after:
         audit.record_event(
@@ -638,7 +814,8 @@ def update_node_limits(
                 "Hub limits changed: concurrent runs "
                 f"{before[0]} -> {after[0]}, runs per chat "
                 f"{before[1]} -> {after[1]}, requests per minute per chat "
-                f"{before[2]} -> {after[2]}."
+                f"{before[2]} -> {after[2]}, max transfer bytes "
+                f"{before[3]} -> {after[3]}."
             ),
         )
     return {
@@ -646,7 +823,192 @@ def update_node_limits(
         "max_concurrent_runs": node.get("max_concurrent_runs"),
         "max_runs_per_chat": node.get("max_runs_per_chat"),
         "chat_requests_per_minute": node.get("chat_requests_per_minute"),
+        "max_transfer_bytes": node.get("max_transfer_bytes"),
     }
+
+
+@router.post(
+    "/nodes/{install_id}/files/upload", response_model = FileTransferResponse
+)
+async def upload_file_to_node(
+    install_id: str,
+    chat_id: str = Form(..., min_length = 1, max_length = 256),
+    path: str = Form(..., min_length = 1, max_length = 4096),
+    transfer_id: str | None = Form(default = None),
+    working_folder: str | None = Form(default = None, max_length = 4096),
+    approved: bool = Form(default = False),
+    file: UploadFile = File(...),
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Send one uploaded file to a node's working folder.
+
+    Owner-only. The file is spooled to disk on the hub (never held whole
+    in memory), then streamed to the node in chunks over its channel with
+    a content hash per chunk and for the whole file; the node puts it in
+    place only when the whole-file hash matches. ``path`` is the file's
+    path relative to the chat's working folder on the node — an absolute
+    path, a ``..`` escape, or a symlink out of the folder is refused by
+    the node before any byte moves. ``transfer_id`` is an optional client
+    token for the progress endpoint; a fresh one is minted when omitted.
+    The transfer holds a run slot like a terminal run, so a busy node or
+    a restricted tier without an approval refuses it visibly.
+    """
+    if not _is_install_id(install_id):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    if transfer_id is not None and not executor_transfers.is_valid_transfer_id(
+        transfer_id
+    ):
+        raise HTTPException(status_code = 400, detail = "Invalid transfer_id.")
+    resolution = resolve_executor_target(install_id, _now_ms())
+    if not resolution.reachable:
+        raise HTTPException(
+            status_code = 409,
+            detail = f"Executor target is {resolution.reason}.",
+        )
+    spool, size, file_sha256, hashes = await _spool_upload(
+        file, cap_bytes = resolution.max_transfer_bytes
+    )
+    try:
+        result = await executor_transfers.upload_to_node(
+            install_id,
+            chat_id = chat_id,
+            path = path,
+            source_path = spool,
+            total_size = size,
+            total_sha256 = file_sha256,
+            chunk_hashes = hashes,
+            working_folder = working_folder,
+            approved = approved,
+            transfer_id = transfer_id,
+        )
+    except Exception as exc:  # noqa: BLE001 -- every transfer failure is an HTTP error
+        raise _transfer_http_error(exc) from exc
+    finally:
+        try:
+            spool.unlink()
+        except OSError:
+            pass
+    return result
+
+
+@router.post("/nodes/{install_id}/files/download")
+async def download_file_from_node(
+    install_id: str,
+    payload: FileDownloadPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Fetch one file from a node's working folder, as a download.
+
+    Owner-only. The node streams the file in chunks over its channel;
+    each chunk is hash-verified as it arrives and the whole-file hash is
+    verified before the bytes are handed to the client, so a corrupted
+    download is a visible failure, never a bad file. ``path`` is relative
+    to the chat's working folder on the node. The response carries the
+    transfer id and the file's SHA-256 in headers.
+    """
+    if not _is_install_id(install_id):
+        raise HTTPException(status_code = 404, detail = "Executor node not found.")
+    if payload.transfer_id is not None and not executor_transfers.is_valid_transfer_id(
+        payload.transfer_id
+    ):
+        raise HTTPException(status_code = 400, detail = "Invalid transfer_id.")
+    resolution = resolve_executor_target(install_id, _now_ms())
+    if not resolution.reachable:
+        raise HTTPException(
+            status_code = 409,
+            detail = f"Executor target is {resolution.reason}.",
+        )
+    spool = _spool_path()
+    handle = spool.open("wb")
+    try:
+        result = await executor_transfers.download_from_node(
+            install_id,
+            chat_id = payload.chat_id,
+            path = payload.path,
+            working_folder = payload.working_folder,
+            approved = payload.approved,
+            transfer_id = payload.transfer_id,
+            on_chunk = lambda data: handle.write(data),
+        )
+    except Exception as exc:  # noqa: BLE001 -- every transfer failure is an HTTP error
+        handle.close()
+        try:
+            spool.unlink()
+        except OSError:
+            pass
+        raise _transfer_http_error(exc) from exc
+    handle.close()
+    filename = Path(payload.path).name or "download"
+    headers = {
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-Transfer-Id": result["transfer_id"],
+        "X-Transfer-Sha256": result["sha256"] or "",
+    }
+
+    def _stream():
+        try:
+            with spool.open("rb") as source:
+                while True:
+                    data = source.read(64 * 1024)
+                    if not data:
+                        break
+                    yield data
+        finally:
+            try:
+                spool.unlink()
+            except OSError:
+                pass
+
+    return StreamingResponse(
+        _stream(),
+        media_type = "application/octet-stream",
+        headers = headers,
+    )
+
+
+@router.get("/transfers/{transfer_id}", response_model = TransferStatusResponse)
+def read_transfer_status(
+    transfer_id: str,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Live progress of one file transfer: bytes moved, total, and status.
+
+    The status is in-memory on the hub and is lost on a restart; the
+    audit log is the durable record. Unknown or aged-out ids are 404.
+    """
+    record = executor_transfers.get_transfer_status(transfer_id)
+    if record is None:
+        raise HTTPException(status_code = 404, detail = "Transfer not found.")
+    return record
+
+
+@router.post(
+    "/transfers/{transfer_id}/cancel", response_model = TransferCancelResponse
+)
+async def cancel_file_transfer(
+    transfer_id: str,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Cancel an in-flight file transfer.
+
+    The node's partial file stays, so a retry resumes instead of
+    restarting. A transfer that already finished, failed, or is unknown
+    reports that nothing was cancelled.
+    """
+    record = executor_transfers.get_transfer_status(transfer_id)
+    if record is None or record.get("status") != "active":
+        return {"cancelled": False}
+    node_install_id = record.get("node_install_id")
+    if not isinstance(node_install_id, str) or not node_install_id:
+        return {"cancelled": False}
+    cancelled = await executor_transfers.cancel_transfer(
+        node_install_id, transfer_id
+    )
+    return {"cancelled": cancelled}
 
 
 @router.get("/audit", response_model = AuditResponse)
@@ -1051,6 +1413,10 @@ async def executor_channel(websocket: WebSocket):
                 connection.last_heartbeat_ms = heartbeat_now
                 grants_db.touch_node_last_seen(node["node_install_id"], heartbeat_now)
                 await websocket.send_json({"type": "heartbeat_ack"})
+            elif frame_type in FILE_FRAME_TYPES:
+                # File transfers: the driver owns the session, the loop
+                # only routes frames to it.
+                executor_transfers.route_transfer_frame(connection, frame)
             elif frame_type == "capabilities":
                 connection.capabilities = frame.get("capabilities")
                 connection.version = str(frame.get("version") or connection.version)
@@ -1265,9 +1631,13 @@ def read_local_limits(
     _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
 ):
-    """This node's own ceiling on simultaneous terminal runs."""
+    """This node's own ceiling on simultaneous terminal runs, and its own
+    cap on a single transferred file."""
 
-    return {"max_concurrent_runs": get_node_max_concurrent_runs()}
+    return {
+        "max_concurrent_runs": get_node_max_concurrent_runs(),
+        "max_transfer_bytes": get_node_max_transfer_bytes(),
+    }
 
 
 @router.put("/limits", response_model = LocalLimitsResponse)
@@ -1276,17 +1646,37 @@ def update_local_limits(
     _current_subject: str = Depends(require_owner),
     _ui_session: None = Depends(require_ui_session),
 ):
-    """Set this node's own ceiling on simultaneous terminal runs, 1–8.
+    """Set this node's own ceiling on simultaneous terminal runs (1–8)
+    and its own cap on a single transferred file (1 byte–1 GiB).
 
-    Owner-only. Applies to the next request, never to a running one.
+    Owner-only. A field left out is left as it is; at least one field
+    must be given. Applies to the next request, never to a run or
+    transfer already going.
     """
     try:
-        limit = validate_max_concurrent_runs(payload.max_concurrent_runs)
+        limit = (
+            validate_max_concurrent_runs(payload.max_concurrent_runs)
+            if payload.max_concurrent_runs is not None
+            else None
+        )
+        transfer_cap = (
+            validate_max_transfer_bytes(payload.max_transfer_bytes)
+            if payload.max_transfer_bytes is not None
+            else None
+        )
     except ValueError as exc:
         raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    if limit is None and transfer_cap is None:
+        raise HTTPException(
+            status_code = 400, detail = "Nothing to change."
+        )
     previous = get_node_max_concurrent_runs()
-    set_node_max_concurrent_runs(limit)
-    if previous != limit:
+    previous_cap = get_node_max_transfer_bytes()
+    if limit is not None:
+        set_node_max_concurrent_runs(limit)
+    if transfer_cap is not None:
+        set_node_max_transfer_bytes(transfer_cap)
+    if previous != get_node_max_concurrent_runs() or previous_cap != get_node_max_transfer_bytes():
         try:
             own_install_id = node_identity().install_id
         except RuntimeError:
@@ -1297,11 +1687,15 @@ def update_local_limits(
             actor = ACTOR_OWNER,
             outcome = "changed",
             detail = (
-                "This node's own ceiling changed: "
-                f"{previous} -> {limit} concurrent runs."
+                "This node's own limits changed: "
+                f"concurrent runs {previous} -> {get_node_max_concurrent_runs()}, "
+                f"max transfer bytes {previous_cap} -> {get_node_max_transfer_bytes()}."
             ),
         )
-    return {"max_concurrent_runs": limit}
+    return {
+        "max_concurrent_runs": get_node_max_concurrent_runs(),
+        "max_transfer_bytes": get_node_max_transfer_bytes(),
+    }
 
 
 @router.delete("/grants/{hub_install_id}", response_model = RevokedResponse)

@@ -533,6 +533,9 @@ class _TransferRun:
             if self.resolution is not None:
                 release_run_slot(self.connection, self.chat_id)
         if exc_type is TransferCancelledError:
+            # Tell the node to stop too, when the cancel did not already
+            # come through cancel_transfer: the partial stays for resume.
+            await self._cancel_on_node()
             if not self._terminal_audited:
                 audit.record_event(
                     audit.EVENT_TRANSFER_CANCELLED,
@@ -569,6 +572,25 @@ class _TransferRun:
     def _check_cancelled(self) -> None:
         if self.session is not None and self.session.cancel_event.is_set():
             raise TransferCancelledError("The transfer was cancelled.")
+
+    async def _wait_cancellable(self, coro):
+        """Await *coro*, raising TransferCancelledError if the transfer is
+        cancelled first, so a cancel lands at once instead of waiting out
+        a handshake or chunk timeout."""
+        assert self.session is not None
+        wait_task = asyncio.create_task(coro)
+        cancel_task = asyncio.create_task(self.session.cancel_event.wait())
+        done, pending = await asyncio.wait(
+            {wait_task, cancel_task}, return_when = asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions = True)
+        if cancel_task in done:
+            await self._cancel_on_node()
+            raise TransferCancelledError("The transfer was cancelled.")
+        return wait_task.result()
 
     def _check_deadline(self) -> None:
         if _now_ms() >= self.deadline_ms:
@@ -645,10 +667,12 @@ class _TransferRun:
         A rejection arrives on ``done`` instead; a timeout fails the transfer.
         """
         assert self.session is not None
-        done, _pending = await asyncio.wait(
-            {self.session.ready, self.session.done},
-            timeout = TRANSFER_HANDSHAKE_TIMEOUT_S,
-            return_when = asyncio.FIRST_COMPLETED,
+        done, _pending = await self._wait_cancellable(
+            asyncio.wait(
+                {self.session.ready, self.session.done},
+                timeout = TRANSFER_HANDSHAKE_TIMEOUT_S,
+                return_when = asyncio.FIRST_COMPLETED,
+            )
         )
         if self.session.done in done:
             result = self.session.done.result()
@@ -666,8 +690,10 @@ class _TransferRun:
         """The terminal answer after the last chunk: completion or rejection."""
         assert self.session is not None
         try:
-            result = await asyncio.wait_for(
-                self.session.done, timeout = TRANSFER_HANDSHAKE_TIMEOUT_S
+            result = await self._wait_cancellable(
+                asyncio.wait_for(
+                    self.session.done, timeout = TRANSFER_HANDSHAKE_TIMEOUT_S
+                )
             )
         except (TimeoutError, asyncio.TimeoutError) as exc:
             raise TransferFailedError(
@@ -806,9 +832,11 @@ async def upload_to_node(
                 for attempt in range(2):
                     await run._send(frame)
                     try:
-                        kind, ack_index, *rest = await asyncio.wait_for(
-                            run.session.acks.get(),
-                            timeout = TRANSFER_CHUNK_TIMEOUT_S,
+                        kind, ack_index, *rest = await run._wait_cancellable(
+                            asyncio.wait_for(
+                                run.session.acks.get(),
+                                timeout = TRANSFER_CHUNK_TIMEOUT_S,
+                            )
                         )
                     except (TimeoutError, asyncio.TimeoutError) as exc:
                         raise TransferFailedError(
@@ -945,9 +973,11 @@ async def download_from_node(
             data = None
             for attempt in range(2):
                 try:
-                    kind, got_index, got_data, got_sha = await asyncio.wait_for(
-                        run.session.chunks.get(),
-                        timeout = TRANSFER_CHUNK_TIMEOUT_S,
+                    kind, got_index, got_data, got_sha = await run._wait_cancellable(
+                        asyncio.wait_for(
+                            run.session.chunks.get(),
+                            timeout = TRANSFER_CHUNK_TIMEOUT_S,
+                        )
                     )
                 except (TimeoutError, asyncio.TimeoutError) as exc:
                     raise TransferFailedError(
