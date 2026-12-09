@@ -8,8 +8,10 @@ destructive approval bound to the request id, channel autostart), slice 4
 (permission tiers, node jail, per-node run ceiling), slice 5 (audit log
 and per-chat fairness limits) and slice 6 (files between machines:
 chunked transfer with hashes, resume and caps) are implemented; durable
-runs are implemented as build-program slice 7 (2026-12-09) and the
-failure/UX matrix as build-program slice 8 (2026-12-09). The design
+runs are implemented as build-program slice 7 (2026-12-09), the
+failure/UX matrix as build-program slice 8 (2026-12-09), and computer
+use / screen frames as build-program slice 9 (2026-12-09) — the last
+unbuilt executor capability in the design's "Later" list. The design
 doc's original "not approved" line is superseded by the build program.
 Terminal execution reuses Studio's local tool runtime classifiers and shell
 selection on the node, and runs inside the node jail (a static confinement
@@ -23,6 +25,9 @@ before dispatching, shows the existing Allow/Deny card, and the node
 re-classifies and enforces.
 **Builds on:** `2026-11-26-desktop-remote-pairing-design.md` (pairing, profiles,
 verified hub origins, plain-chat boundary) and the mesh node inventory.
+Slice 9 (computer use / screen frames, 2026-12-09) is implemented; see
+"Computer use / screen frames" below. The design doc's original "not
+approved" line is superseded by the build program.
 
 ## Intent
 
@@ -693,11 +698,85 @@ run record keeps whatever streamed so far.
 
 ## Later, named so they are not forgotten
 
-- Remote screen frames for computer use.
 - A node file browser.
 - Hub/node version negotiation beyond refusing a mismatch.
 - Multi-user accounts and sharing (Open WebUI's territory; out of scope for the
   same-user goal).
+
+### Computer use / screen frames (built, slice 9, 2026-12-09)
+
+The design's "Later" sketch said only "remote screen frames for computer
+use". As built, two tools ride the existing `tool_request` envelope
+(protocol version 1 — no new frame types, no envelope change), reusing
+Studio's local computer-use stack (`core.inference.computer_use`) on the
+node instead of inventing a second one:
+
+- **`screenshot`** — one frame, on request. The node captures through its
+  own backend (`screen.take`, resized to at most 1008 px, JPEG quality
+  80, 2 MiB base64 cap) and returns it in the `tool_result`'s `frame`
+  field. A frame is transient: the hub keeps only the latest frame per
+  chat in memory (`core.executor.frames`), never in `executor.db`, never
+  in the audit log, never in a run record — the record may say a frame
+  was captured, never carry its pixels. The chat shows the latest frame
+  with dimensions, display and capture time, and a Take screenshot
+  button that dispatches through the same seam the model uses.
+  There is no continuous stream: one frame per request, on request.
+- **`computer`** — one call's worth of the local tool's actions (at most
+  8, in order, stopping at the first failure), validated by
+  `actions.parse_actions` and driven through the same backend calls the
+  local tool uses. The result carries a fresh frame taken after the
+  actions, so the model sees what actually happened, and the frame
+  reaches the model through the same image envelope the local tool
+  appends. Coordinates are the 0–1000 grid (the hub offers the tool in
+  grid mode for remote chats), mapped against a fresh screenshot taken
+  on the node at action time.
+
+Tier rules, decided here because the sketch did not say (enforced on the
+hub before dispatch and re-enforced on the node on receipt):
+
+- `restricted` — no input at all, and a screenshot only with an explicit
+  approval: the screen is outside the working folder, and the restricted
+  tier reads only inside it.
+- `approve` / `full` — screenshots and input run without asking, except a
+  destructive action, which needs an explicit approval bound to the
+  request id in *every* tier, exactly like a destructive terminal
+  command.
+- Destructive, for computer use: any click (it can confirm a dialog),
+  a drag, typing that submits, a key chord from the local policy's risky
+  set, and opening a sensitive app (a terminal, a password manager, a
+  system tool). Move, scroll, wait, plain typing and a benign key are
+  not destructive.
+
+Safety, shared with terminal runs: a frame/input request holds a run
+slot (hub ceiling, per-chat cap, per-minute rate budget — unlike
+transfers, these are model tool calls, so the rate limiter applies),
+the node's ceiling counts terminal runs, transfers and computer runs
+together, and every request and outcome is an audit row with the
+request id, chat, node, actor and outcome — never typed text (the
+detail and the run's command carry char counts and the action's shape,
+never the text itself) and never the frame. A frame or input request to
+an offline/revoked node fails visibly like a terminal dispatch. The
+node's runtime guards are the local tool's: blocked chords are never
+sent, an OS security prompt halts the call, and nothing lands on
+Unsloth's own window on the node (a click on a waiting Allow button
+there would be the model approving itself).
+
+Model path: the client strip for remote chats keeps `terminal` and
+`computer` (was terminal only); the hub offers the computer tool only
+when the target node advertises it (a node without a working screen
+backend advertises neither `screenshot` nor `computer`), and the
+Allow/Deny card pauses a call the tier or the action requires. The
+`computer` tool description names the remote node and its OS.
+
+Deviations from the local tool, recorded: the node keeps no frame
+between requests, so there is no target-moved re-check against the
+frame the model saw — coordinates are interpreted against the screen as
+captured at action time, and the model should screenshot first (the
+tool description says so). There is no per-chat app-allow list on the
+node — the grant tier is the allow list — and no node-side grace period:
+a channel drop ends the wait, the current backend call finishes, and
+no further action runs. The kernel sandbox stays unwired: the node jail
+is still a policy jail (see "Node jail" above).
 
 ## Decisions left to the builder
 
@@ -782,5 +861,8 @@ which Full access gives up by definition.
 
 ## Approval
 
-Approved for the slice-by-slice build program (2026-12-08). Slices 1–7
-are implemented; the remaining slices follow the same program.
+Approved for the slice-by-slice build program (2026-12-08). Slices 1–9
+are implemented. What remains is the kernel-sandbox wiring (the node jail
+stays a policy jail), a node file browser, version negotiation beyond
+refusing a mismatch — and the live two-machine pairing test, still
+parked, which gates upstreaming.
