@@ -98,10 +98,13 @@ const REMOTE_CHAT_EXECUTION_FIELDS = [
 /**
  * The common outgoing-payload guard: local mode is returned untouched, remote mode loses
  * every execution-capable field while keeping model, messages, and stream settings.
- * A remote chat pinned to a paired node keeps only the terminal tool: its
- * execution happens on the node, never on this client or the hub, so the
- * terminal stays on and everything else is still stripped. Provider-hosted
- * code execution stays disabled either way.
+ * A remote chat pinned to a paired node keeps only the terminal and computer
+ * tools: its execution happens on the node, never on this client or the hub,
+ * so those stay on and everything else is still stripped. Whether the model
+ * is actually offered the computer tool is the hub's call — it offers it
+ * only when the target node advertises it — so naming it here never offers
+ * work a node cannot do. Provider-hosted code execution stays disabled
+ * either way.
  */
 export function applyRemoteChatToolPolicy<T>(
   payload: T,
@@ -114,7 +117,7 @@ export function applyRemoteChatToolPolicy<T>(
   };
   if (executor) {
     guarded.enable_tools = true;
-    guarded.enabled_tools = ["terminal"];
+    guarded.enabled_tools = ["terminal", "computer"];
   } else {
     guarded.enable_tools = false;
   }

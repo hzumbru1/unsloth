@@ -15516,12 +15516,12 @@ def execute_tool(
         timeout if timeout is None or isinstance(timeout, (int, float)) else _EXEC_TIMEOUT
     )
     # A chat pinned to a remote node never executes here: only its terminal
-    # tool runs, on the node, through the executor channel. Anything else
-    # the model asks for is a visible refusal, never a local run.
-    if remote_executor is not None and name != "terminal":
+    # and computer tools run, on the node, through the executor channel.
+    # Anything else the model asks for is a visible refusal, never a local run.
+    if remote_executor is not None and name not in ("terminal", "computer"):
         return (
-            "Error: this chat runs on a remote node, so only the terminal tool "
-            "is available there. Pick plain chat or a local target to run "
+            "Error: this chat runs on a remote node, so only the terminal and "
+            f"computer tools are available there. Pick plain chat or a local target to run "
             f"'{name}' here."
         )
     if is_browser_tool(name):
@@ -15540,6 +15540,25 @@ def execute_tool(
         return execute(arguments, thread_id)
 
     if is_computer_tool(name):
+        if remote_executor is not None:
+            from core.executor.dispatch import execute_remote_computer_sync
+
+            deadline_ms = int(time.time() * 1000) + int(
+                effective_timeout if effective_timeout is not None else _EXEC_TIMEOUT
+            ) * 1000
+            return execute_remote_computer_sync(
+                remote_executor,
+                chat_id = thread_id or session_id or "",
+                args = arguments if isinstance(arguments, dict) else {},
+                deadline_ms = deadline_ms,
+                approved = host_access_approved,
+                cancel_event = cancel_event,
+                timeout_s = (
+                    float(effective_timeout)
+                    if effective_timeout is not None
+                    else None
+                ),
+            )
         return execute_computer_tool(
             arguments,
             cancel_event = cancel_event,

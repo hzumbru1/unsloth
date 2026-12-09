@@ -1102,6 +1102,30 @@ def read_executor_run(
     return {**record, "output_preview": False}
 
 
+@router.get("/frames")
+def read_latest_frame(
+    chat_id: str = Query(...),
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """The chat's latest screen frame from its executor node, if any.
+
+    Transient by design: the hub keeps one frame per chat in memory
+    only — a hub restart drops it, and a chat with no screenshot yet is
+    404. The pixels never reach the audit log or a run record; the run
+    record says a frame was captured, and this endpoint is the only
+    place the picture itself can be read back.
+    """
+    from core.executor import frames as frame_store
+
+    frame = frame_store.latest_frame(chat_id)
+    if frame is None:
+        raise HTTPException(
+            status_code = 404, detail = "This chat has no screen frame yet."
+        )
+    return frame
+
+
 @router.get("/audit", response_model = AuditResponse)
 def list_audit(
     node_install_id: str | None = Query(default = None),
@@ -1164,6 +1188,38 @@ def _close_live_channel(install_id: str, *, reason: str) -> None:
         return
 
 
+def _validated_frame(value) -> dict | None:
+    """A frame from a node's ``tool_result``, or ``None`` when it is not
+    one: a dict with base64 JPEG data and positive dimensions, under the
+    frame cap. A bad frame never fails the dispatch — the text result
+    still lands, and the chat simply shows no new picture."""
+    if not isinstance(value, dict):
+        return None
+    data = value.get("data")
+    width = value.get("width")
+    height = value.get("height")
+    if (
+        not isinstance(data, str)
+        or not data
+        or len(data) > 2 * 1024 * 1024
+        or not isinstance(width, int)
+        or width <= 0
+        or not isinstance(height, int)
+        or height <= 0
+    ):
+        return None
+    return {
+        "data": data,
+        "mime_type": "image/jpeg",
+        "width": width,
+        "height": height,
+        "display": value.get("display") if isinstance(value.get("display"), int) else 0,
+        "captured_at_ms": value.get("captured_at_ms")
+        if isinstance(value.get("captured_at_ms"), int)
+        else 0,
+    }
+
+
 def _resolve_tool_answer(connection: ChannelConnection, frame: dict) -> bool:
     """Resolve a node's terminal answer to its pending dispatch.
 
@@ -1182,6 +1238,7 @@ def _resolve_tool_answer(connection: ChannelConnection, frame: dict) -> bool:
     )
     if future is not None and not future.done():
         if frame.get("type") == "tool_result":
+            result_frame = _validated_frame(frame.get("frame"))
             future.set_result(
                 {
                     "status": frame.get("status") or "ok",
@@ -1192,10 +1249,24 @@ def _resolve_tool_answer(connection: ChannelConnection, frame: dict) -> bool:
                     "truncated": bool(frame.get("truncated")),
                     "timed_out": bool(frame.get("timed_out")),
                     "cancelled": bool(frame.get("cancelled")),
+                    "frame": result_frame,
                     "acknowledged": isinstance(request_id, str)
                     and request_id in connection.acked_request_ids,
                 }
             )
+            # A frame is transient: the chat keeps only the latest one,
+            # in memory, never in the run record or the audit log.
+            if result_frame is not None and isinstance(request_id, str):
+                record = runs.get_run(request_id)
+                if record is not None and record.get("chat_id"):
+                    from core.executor import frames as frame_store
+
+                    frame_store.store_frame(
+                        record["chat_id"],
+                        result_frame,
+                        request_id = request_id,
+                        node_install_id = connection.node_install_id,
+                    )
         else:
             future.set_result(
                 {
@@ -1335,7 +1406,12 @@ async def send_tool_request(
     tool loops can call it too; this endpoint is the manual seam for it.
     A terminal request runs on the node and streams back as a ``tool_result``;
     a refusal (bad folder, blocked or unapproved destructive command) comes
-    back as a ``tool_reject`` with its reason, never as a local run.
+    back as a ``tool_reject`` with its reason, never as a local run. A
+    ``screenshot`` or ``computer`` request works the same way: the frame
+    comes back in the answer's ``frame`` field (and as the chat's latest
+    frame at ``GET /frames``), and an input refusal names its reason —
+    ``tier_denied`` under the restricted tier, ``destructive_denied``
+    without an approval bound to the request id.
     """
     from core.executor.targets import TargetUnavailableError
     from core.executor.dispatch import (

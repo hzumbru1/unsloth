@@ -26,12 +26,32 @@ def node_capabilities() -> dict:
         shell = "powershell"
     else:
         shell = os.path.basename(os.environ.get("SHELL") or "/bin/sh") or "sh"
+    tools = ["terminal"]
+    if _computer_use_available():
+        # Screen frames and pointer/keyboard input run on this node; see
+        # core/executor/computer.py. A headless machine advertises
+        # neither, so a hub never offers it work it cannot do.
+        tools.extend(["screenshot", "computer"])
     return {
         "os": platform.system().lower(),
         "shell": shell,
         # The terminal tool runs on a node; see core/executor/terminal.py.
-        "tools": ["terminal"],
+        "tools": tools,
         # The tier this node offers by default; a per-hub tier replaces it
         # in the hello and status the node sends to that hub.
         "tier": get_node_tier(),
     }
+
+
+def _computer_use_available() -> bool:
+    """True when this machine has a working computer-use backend.
+
+    Never raises: a backend that cannot start means the tools are not
+    advertised, not a failed capability check.
+    """
+    try:
+        from core.inference.computer_use.backends import get_backend
+
+        return get_backend().unavailable_reason() is None
+    except Exception:  # noqa: BLE001 -- an unusable backend is not advertised
+        return False

@@ -17,6 +17,15 @@ enforces its own ceiling on simultaneous runs. Output streams back as
 
 ``websockets`` is imported lazily, the way the realtime-speech path does it,
 so a Studio install without it still starts; only the channel needs it.
+
+A ``screenshot`` or ``computer`` tool request runs on this machine's own
+computer-use backend (see ``core.executor.computer``): a frame is captured
+and returned in the ``tool_result``, and pointer/keyboard actions run
+through the same backend calls the local computer tool uses, under the
+grant's tier — restricted allows no input and a screenshot only with an
+approval, and a destructive action runs only with an approval bound to
+that request id. A frame or input request holds a run slot exactly like
+a terminal run.
 """
 
 from __future__ import annotations
@@ -159,6 +168,13 @@ class NodeChannel:
         # process group through the event; nothing keeps running headless.
         self._running: dict[str, asyncio.Task] = {}
         self._run_cancels: dict[str, threading.Event] = {}
+        # In-flight computer-use runs, by request id. A frame or input
+        # request holds a run slot exactly like a terminal run, so the
+        # ceiling counts terminal runs, transfers and computer runs
+        # together; the cancel event lives in ``_run_cancels`` with the
+        # terminal runs, so a tool_cancel stops one the same way.
+        self._computer_running: set[str] = set()
+        self._computer_tasks: dict[str, asyncio.Task] = {}
         # In-flight file transfers, by transfer id. Uploads are received
         # frame by frame; downloads stream from a task in
         # ``_transfer_tasks``. A transfer id is forgotten once the transfer
@@ -431,6 +447,211 @@ class NodeChannel:
             self._running.pop(request_id, None)
             self._run_cancels.pop(request_id, None)
 
+    def _active_run_count(self) -> int:
+        """Runs in flight on this node, of every kind the ceiling counts:
+        terminal runs, file transfers, and computer-use runs."""
+        return (
+            len(self._running)
+            + len(self._transfer_sessions)
+            + len(self._computer_running)
+        )
+
+    async def _run_computer_request(
+        self,
+        websocket,
+        *,
+        request_id: str,
+        chat_id: str | None,
+        tool: str,
+        args: dict,
+        deadline_ms: int,
+        cancel_event: threading.Event,
+    ) -> None:
+        """Run one accepted screenshot or computer request and answer.
+
+        The capture and the input actions run in a thread (backend calls
+        block); a cancel between actions ends the call, and a channel
+        that drops mid-run cancels this task, so no answer is attempted
+        on a dead socket. The frame travels in the ``tool_result``; the
+        audit row and the hub's run record carry its size, never the
+        pixels.
+        """
+        from core.executor.computer import (
+            capture_frame,
+            frame_summary,
+            run_computer_actions,
+        )
+        from core.inference.computer_use.backends import get_backend
+
+        started_ms = self._now_ms()
+        try:
+            if tool == "screenshot":
+                display = args.get("display")
+                frame = await asyncio.to_thread(
+                    capture_frame,
+                    get_backend(),
+                    display = (
+                        int(display)
+                        if isinstance(display, int)
+                        else None
+                    ),
+                )
+                output = frame_summary(frame)
+                result_frame = frame
+            else:
+                from core.inference.computer_use.actions import parse_actions
+
+                actions = parse_actions(args)
+                output, result_frame = await asyncio.to_thread(
+                    run_computer_actions,
+                    get_backend(),
+                    actions,
+                    cancel_event = cancel_event,
+                    coordinates = "grid",
+                )
+            status = "ok"
+            if output.startswith("Error:"):
+                # An action failed mid-call: the run still answers
+                # terminally, with the failure in its text, like a
+                # terminal command that ran and failed.
+                status = "error"
+            self._audit(
+                audit.EVENT_COMPLETED if status == "ok" else audit.EVENT_FAILED,
+                request_id = request_id,
+                chat_id = chat_id,
+                outcome = "completed" if status == "ok" else "failed",
+                detail = (
+                    f"{tool} run finished. Duration "
+                    f"{self._now_ms() - started_ms} ms."
+                    + (
+                        f" {frame_summary(result_frame)}"
+                        if result_frame is not None
+                        else ""
+                    )
+                ),
+            )
+            await self._send(
+                websocket,
+                {
+                    "type": "tool_result",
+                    "request_id": request_id,
+                    "status": status,
+                    "exit_code": None,
+                    "output": output,
+                    "duration_ms": self._now_ms() - started_ms,
+                    "truncated": False,
+                    "timed_out": False,
+                    "cancelled": False,
+                    "frame": result_frame,
+                },
+            )
+        except asyncio.CancelledError:
+            self._audit(
+                audit.EVENT_CANCELLED,
+                request_id = request_id,
+                chat_id = chat_id,
+                outcome = "cancelled",
+                detail = "The channel went away mid-run.",
+            )
+            cancel_event.set()
+            raise
+        except Exception as exc:  # noqa: BLE001 -- a run failure is a result, not a dead channel
+            self._audit(
+                audit.EVENT_FAILED,
+                request_id = request_id,
+                chat_id = chat_id,
+                outcome = "failed",
+                detail = f"Execution error: {exc}",
+            )
+            try:
+                await self._send(
+                    websocket,
+                    {
+                        "type": "tool_result",
+                        "request_id": request_id,
+                        "status": "error",
+                        "exit_code": None,
+                        "output": f"Execution error: {exc}",
+                        "duration_ms": self._now_ms() - started_ms,
+                        "truncated": False,
+                        "timed_out": False,
+                        "cancelled": False,
+                    },
+                )
+            except Exception:
+                pass
+        finally:
+            self._computer_running.discard(request_id)
+            self._computer_tasks.pop(request_id, None)
+            self._run_cancels.pop(request_id, None)
+
+    async def _handle_computer_tool(
+        self, websocket, frame: dict, *, request_id: str, chat_id: str | None
+    ) -> None:
+        """Guard and run one screenshot or computer request.
+
+        Guards, in order: the deadline has not passed, the arguments
+        parse, the grant's tier allows the call (restricted: no input at
+        all, a screenshot only with an approval), a destructive action
+        carries an approval bound to this request id, and the node is
+        under its run ceiling. Any guard failure is a visible
+        ``tool_reject`` with a reason; nothing runs.
+        """
+        from core.executor.computer import check_computer_tier
+        from core.executor.tiers import get_node_max_concurrent_runs, get_node_tier
+
+        tool = str(frame.get("tool"))
+        deadline_ms = frame.get("deadline_ms")
+        if isinstance(deadline_ms, int) and deadline_ms < self._now_ms():
+            await self._reject(websocket, request_id, "expired", chat_id = chat_id)
+            return
+        args = frame.get("args") if isinstance(frame.get("args"), dict) else {}
+        allowed, tier_reason, tier_detail = check_computer_tier(
+            get_node_tier(self.hub_install_id),
+            args = args,
+            approved = frame.get("approved") is True,
+        )
+        if not allowed:
+            await self._reject(
+                websocket, request_id, tier_reason, tier_detail, chat_id = chat_id
+            )
+            return
+        node_limit = get_node_max_concurrent_runs()
+        if self._active_run_count() >= node_limit:
+            await self._reject(
+                websocket,
+                request_id,
+                "node_busy",
+                f"This node is already running {self._active_run_count()} "
+                f"command(s) (limit {node_limit}).",
+                chat_id = chat_id,
+            )
+            return
+        self._audit(
+            audit.EVENT_STARTED,
+            request_id = request_id,
+            chat_id = chat_id,
+            outcome = "started",
+            detail = f"{tool} request accepted and started on this node.",
+        )
+        cancel_event = threading.Event()
+        self._run_cancels[request_id] = cancel_event
+        self._computer_running.add(request_id)
+        task = asyncio.create_task(
+            self._run_computer_request(
+                websocket,
+                request_id = request_id,
+                chat_id = chat_id,
+                tool = tool,
+                args = args,
+                deadline_ms = int(deadline_ms)
+                if isinstance(deadline_ms, int)
+                else self._now_ms() + 300_000,
+                cancel_event = cancel_event,
+            )
+        )
+        self._computer_tasks[request_id] = task
+
     async def _handle_tool_request(self, websocket, frame: dict) -> None:
         """Acknowledge receipt, guard the request, then run it.
 
@@ -459,6 +680,11 @@ class NodeChannel:
         if request_id in self._seen_request_ids:
             return
         self._seen_request_ids.add(request_id)
+        if frame.get("tool") in ("screenshot", "computer"):
+            await self._handle_computer_tool(
+                websocket, frame, request_id = request_id, chat_id = chat_id
+            )
+            return
         if frame.get("tool") != "terminal":
             await self._reject(
                 websocket,
@@ -547,14 +773,15 @@ class NodeChannel:
             await self._reject(websocket, request_id, "jail_escape", str(exc), chat_id = chat_id)
             return
         node_limit = get_node_max_concurrent_runs()
-        # The ceiling counts terminal runs and file transfers together: a
-        # transfer in flight holds a slot exactly like a run.
-        if len(self._running) + len(self._transfer_sessions) >= node_limit:
+        # The ceiling counts terminal runs, file transfers and computer
+        # runs together: a transfer or a frame/input request in flight
+        # holds a slot exactly like a run.
+        if self._active_run_count() >= node_limit:
             await self._reject(
                 websocket,
                 request_id,
                 "node_busy",
-                f"This node is already running {len(self._running) + len(self._transfer_sessions)} command(s) "
+                f"This node is already running {self._active_run_count()} command(s) "
                 f"(limit {node_limit}).",
                 chat_id = chat_id,
             )
@@ -673,7 +900,7 @@ class NodeChannel:
         from core.executor.tiers import get_node_max_concurrent_runs
 
         limit = get_node_max_concurrent_runs()
-        active = len(self._running) + len(self._transfer_sessions)
+        active = self._active_run_count()
         return active >= limit, active, limit
 
     async def _handle_file_upload_start(self, websocket, frame: dict) -> None:
@@ -1495,6 +1722,8 @@ class NodeChannel:
             # goes away, and a reconnect never resumes an old run.
             self._cancel_running()
             for task in list(self._running.values()):
+                task.cancel()
+            for task in list(self._computer_tasks.values()):
                 task.cancel()
             # Transfers stop too, but their partial files stay on disk:
             # a retry after the reconnect resumes instead of restarting.

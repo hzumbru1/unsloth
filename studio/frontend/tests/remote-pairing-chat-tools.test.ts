@@ -373,15 +373,15 @@ test("the common payload boundary applies the remote guard to every built body",
   );
 });
 
-test("a remote chat pinned to a node keeps only the terminal tool", () => {
+test("a remote chat pinned to a node keeps only the terminal and computer tools", () => {
   const executor = "a".repeat(64);
   for (const [name, payload] of BRANCHES) {
     const guarded = applyRemoteChatToolPolicy(payload, REMOTE, executor);
     assert.equal(guarded.enable_tools, true, `${name}: enable_tools`);
     assert.deepEqual(
       guarded.enabled_tools,
-      ["terminal"],
-      `${name}: enabled_tools is not exactly the terminal`,
+      ["terminal", "computer"],
+      `${name}: enabled_tools is not exactly the terminal and computer tools`,
     );
     // The timeout survives (the node run needs its bound); every other
     // execution field is still stripped.

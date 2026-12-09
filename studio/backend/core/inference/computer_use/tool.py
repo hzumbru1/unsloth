@@ -52,15 +52,22 @@ def _point_rule(mode: str) -> str:
     return "x and y are pixels in the latest screenshot, counted from its top-left corner."
 
 
-def computer_tool(mode: str = "pixels", backend: Optional[Backend] = None) -> dict:
+def computer_tool(
+    mode: str = "pixels",
+    backend: Optional[Backend] = None,
+    *,
+    os_name: Optional[str] = None,
+    shortcut_modifier: Optional[str] = None,
+) -> dict:
     backend = backend or get_backend()
-    mod = backend.shortcut_modifier
+    mod = shortcut_modifier or backend.shortcut_modifier
+    os_label = os_name or backend.os_name
     return {
         "type": "function",
         "function": {
             "name": COMPUTER_TOOL_NAME,
             "description": (
-                f"See and control this computer ({backend.os_name}) while the user watches: its "
+                f"See and control this computer ({os_label}) while the user watches: its "
                 "screen, mouse and keyboard. No other tool can do that, code tools included. "
                 "Start with a screenshot. "
                 + _point_rule(mode)

@@ -7012,8 +7012,8 @@ const CodeToolsToggle: FC = () => {
   );
   const codeToolsEnabled = useChatRuntimeStore(codeToolsOn);
   const setCodeToolsEnabled = useChatRuntimeStore((s) => s.setCodeToolsEnabled);
-  // A pinned executor target re-enables the pill: only the terminal tool
-  // runs, on that node. Every other remote pill stays disabled.
+  // A pinned executor target re-enables the pill: only the terminal and
+  // computer tools run, on that node. Every other remote pill stays disabled.
   const disabled =
     (remotePlainChat && !remoteExecutorTarget.executor) ||
     (modelLoaded && !(supportsTools || supportsBuiltinCodeExecution));

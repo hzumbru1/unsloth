@@ -177,6 +177,26 @@ def needs_tool_confirmation(
                 break
         except Exception:  # noqa: BLE001 -- a policy lookup failure never blocks the run
             pass
+    # A computer call bound for a remote node pauses for the chat's
+    # Allow/Deny card when the node's tier or the action requires it:
+    # any call under the restricted tier, and a destructive action in any
+    # tier. The node enforces the same classification, so a card the hub
+    # never showed cannot run. A routine move, scroll or screenshot
+    # under approve/full runs without asking, like a routine command.
+    if remote_executor is not None and name == "computer":
+        try:
+            from core.executor import grants_db
+            from core.executor.computer import computer_needs_approval
+
+            tier = None
+            for node in grants_db.list_paired_nodes():
+                if node.get("node_install_id") != remote_executor:
+                    continue
+                tier = node.get("tier")
+                break
+            return computer_needs_approval(arguments, tier)
+        except Exception:  # noqa: BLE001 -- a policy lookup failure never blocks the run
+            pass
     if is_high_risk is None or never_needs is None:
         from core.inference import tools
         is_high_risk = is_high_risk or tools.is_high_risk_tool_call

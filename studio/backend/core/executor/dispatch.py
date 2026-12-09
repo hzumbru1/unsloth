@@ -149,17 +149,28 @@ def release_run_slot(connection, chat_id: str) -> None:
 def check_hub_tier(
     resolution,
     *,
+    tool: str = "terminal",
     args: dict | None = None,
     working_folder: str | None = None,
     approved: bool = False,
 ) -> None:
-    """Enforce the node's tier on the hub, before dispatching a terminal call.
+    """Enforce the node's tier on the hub, before dispatching a tool call.
 
     Raises :class:`TierDeniedError` with a detail naming the tier and the
-    refused command class. The node re-enforces the same rule on receipt
-    with real path resolution; the hub's outside-read check here is lexical
-    only, so the node is authoritative.
+    refused command class (or the refused computer action). The node
+    re-enforces the same rule on receipt with real path resolution (or
+    real screen state); the hub's checks here are lexical only, so the
+    node is authoritative.
     """
+    if tool in ("screenshot", "computer"):
+        from core.executor.computer import check_computer_tier
+
+        allowed, reason, detail = check_computer_tier(
+            resolution.tier, args = args, approved = approved
+        )
+        if not allowed:
+            raise TierDeniedError(reason, detail)
+        return
     from core.executor.remote_run import remote_terminal_is_destructive
     from core.executor.tiers import (
         check_tier,
@@ -330,12 +341,13 @@ async def dispatch_tool_request(
         raise TargetUnavailableError("unreachable", node_install_id)
     if int(deadline_ms) < _now_ms():
         raise ValueError("The tool request deadline has already passed.")
-    if tool == "terminal":
+    if tool in ("terminal", "screenshot", "computer"):
         # The hub refuses first, so a tier-denied call never crosses the
         # channel; the node re-enforces the same rule on receipt.
         try:
             check_hub_tier(
                 resolution,
+                tool = tool,
                 args = args,
                 working_folder = working_folder,
                 approved = approved,
@@ -348,7 +360,7 @@ async def dispatch_tool_request(
                 request_id = request_id,
                 actor = ACTOR_OWNER,
                 outcome = "refused",
-                reason = "tier_denied",
+                reason = exc.reason,
                 detail = exc.detail,
             )
             raise
@@ -429,7 +441,7 @@ async def dispatch_tool_request(
         chat_id = chat_id,
         node_install_id = node_install_id,
         tool = tool,
-        command = str((args or {}).get("command") or "") if tool == "terminal" else "",
+        command = _run_command(tool, args),
         working_folder = working_folder,
         approved = approved,
     ):
@@ -586,6 +598,19 @@ async def dispatch_tool_request(
         connection.acked_request_ids.discard(request_id)
 
 
+def _run_command(tool: str, args: dict | None) -> str:
+    """The run record's label for one dispatch: the command for a terminal
+    run, the action summary for a screenshot or computer run (typed text
+    truncated, never in full)."""
+    if tool == "terminal":
+        return str((args or {}).get("command") or "")
+    if tool in ("screenshot", "computer"):
+        from core.executor.computer import describe_computer_args
+
+        return describe_computer_args(args)
+    return ""
+
+
 def _record_terminal_outcome(
     outcome: dict, node_install_id: str, chat_id: str, request_id: str
 ) -> None:
@@ -632,11 +657,18 @@ def _record_terminal_outcome(
         # killing the run at its deadline and the hub giving up waiting
         # both close the run as failed/timeout.
         run_reason = "timeout" if outcome.get("timed_out") else "error"
-    detail = f"Exit code {outcome.get('exit_code')}."
+    detail = ""
+    if outcome.get("exit_code") is not None:
+        detail += f"Exit code {outcome.get('exit_code')}."
     if outcome.get("duration_ms") is not None:
         detail += f" Duration {outcome.get('duration_ms')} ms."
     if outcome.get("timed_out"):
         detail += " The command timed out."
+    if outcome.get("frame"):
+        # The frame itself is never in the log; its size is the record.
+        from core.executor.computer import frame_summary
+
+        detail += " " + frame_summary(outcome["frame"])
     # The audit row carries the same named reason as the run record
     # (timeout, error, cancelled) — a terminal outcome must be visible
     # in the log with its reason, not just as a bare "failed".
@@ -887,6 +919,244 @@ def execute_remote_terminal_sync(
     return format_remote_tool_result(outcome, node_display_name = display_name)
 
 
+def format_remote_computer_result(
+    outcome: dict, *, node_display_name: str | None = None
+) -> str:
+    """Turn a node's computer answer into the tool result the model sees.
+
+    The shape matches the local computer tool: a line naming what was
+    done (and what stopped it), plus — through the caller — the frame
+    the node took after the actions. A rejection names its reason and
+    the node, so the model (and the user reading the transcript) can
+    tell a refusal from an action that ran and failed.
+    """
+    node = node_display_name or "the remote node"
+    if outcome.get("status") == "rejected":
+        reason = outcome.get("reason") or "rejected"
+        detail = outcome.get("detail") or ""
+        text = f"Error: {node} refused the computer call ({reason})."
+        if detail:
+            text += f" {detail}"
+        return text
+    if outcome.get("status") != "ok":
+        detail = outcome.get("detail") or outcome.get("output") or ""
+        text = f"Error: the computer call on {node} failed."
+        if detail:
+            text += f" {detail}"
+        return text
+    output = outcome.get("output") or ""
+    if outcome.get("timed_out"):
+        return (
+            f"Error: the computer call timed out on {node}."
+            + (f"\nPartial output:\n{output}" if output.strip() else "")
+        )
+    if outcome.get("cancelled"):
+        return "Execution cancelled." + (f"\n{output}" if output.strip() else "")
+    return output.strip() or "(no output)"
+
+
+def execute_remote_computer_sync(
+    node_install_id: str,
+    *,
+    chat_id: str,
+    args: dict | None = None,
+    deadline_ms: int,
+    approved: bool = False,
+    cancel_event: threading.Event | None = None,
+    timeout_s: float | None = None,
+) -> str:
+    """Run one computer call on a node, from a worker thread.
+
+    Mirrors :func:`execute_remote_terminal_sync`: fail fast on tier and
+    target checks, pause a destructive call without its approval, drive
+    the dispatch on the channel's loop, and return the model-facing
+    result string — with the node's frame attached as an image, exactly
+    as the local computer tool attaches its screenshot. Every failure
+    path returns a visible error string; nothing here raises, falls back
+    to local execution, or retries on another machine.
+    """
+    from core.executor.computer import (
+        check_computer_tier,
+        classify_computer_actions,
+        frame_envelope,
+    )
+
+    display_name = _node_display_name(node_install_id)
+    request_id = uuid.uuid4().hex
+    try:
+        _kind, destructive, _detail = classify_computer_actions(args)
+    except ValueError as exc:
+        return f"Error: {exc}"
+    try:
+        _resolution = resolve_executor_target(node_install_id, _now_ms())
+        allowed, reason, detail = check_computer_tier(
+            _resolution.tier,
+            args = args,
+            approved = approved,
+            include_destructive = False,
+        )
+        if not allowed:
+            audit.record_event(
+                audit.EVENT_TOOL_REQUEST,
+                node_install_id = node_install_id,
+                chat_id = chat_id,
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "refused",
+                reason = reason,
+                detail = detail,
+            )
+            return f"Error: {display_name} refused the computer call ({reason}). {detail}"
+    except TargetUnavailableError as exc:
+        audit.record_event(
+            audit.EVENT_TOOL_REQUEST,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "refused",
+            reason = exc.reason,
+            detail = f"Executor target is {exc.reason}.",
+        )
+        return (
+            f"Error: {display_name} is unavailable ({exc.reason}). "
+            "This chat will not run anywhere else."
+        )
+    if destructive and not approved:
+        audit.record_event(
+            audit.EVENT_DENIED,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "denied",
+            reason = "destructive_denied",
+            detail = (
+                "This computer action is destructive, so it needs an explicit "
+                "approval before it runs on the node."
+            ),
+        )
+        return (
+            f"Error: {display_name} refused the computer call "
+            "(destructive_denied). This computer action is destructive, so it needs "
+            "an explicit approval before it runs on the node."
+        )
+    if destructive and approved:
+        audit.record_event(
+            audit.EVENT_APPROVED,
+            node_install_id = node_install_id,
+            chat_id = chat_id,
+            request_id = request_id,
+            actor = ACTOR_OWNER,
+            outcome = "approved",
+            reason = "destructive_approved",
+            detail = "A destructive computer action runs with an explicit approval.",
+        )
+
+    async def _dispatch() -> dict:
+        outcome = await dispatch_tool_request(
+            node_install_id,
+            chat_id = chat_id,
+            tool = "computer",
+            args = args,
+            deadline_ms = deadline_ms,
+            working_folder = None,
+            approved = approved,
+            request_id = request_id,
+        )
+        return outcome
+
+    connection = registry.get(node_install_id)
+    loop = connection.loop if connection is not None else None
+    if loop is None or connection is None or connection.websocket is None:
+        return (
+            f"Error: {display_name} is not reachable. "
+            "This chat will not run anywhere else."
+        )
+    request_future = asyncio.run_coroutine_threadsafe(_dispatch(), loop)
+    wait_s = timeout_s if timeout_s is not None else max(
+        1.0, (int(deadline_ms) - _now_ms()) / 1000.0
+    ) + TOOL_RESULT_GRACE_S + 5.0
+    deadline_wait = time.monotonic() + wait_s
+    cancelled = False
+    while True:
+        try:
+            outcome = request_future.result(timeout = 0.25)
+            break
+        except concurrent.futures.TimeoutError:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if time.monotonic() >= deadline_wait:
+                request_future.cancel()
+                audit.record_event(
+                    audit.EVENT_FAILED,
+                    node_install_id = node_install_id,
+                    chat_id = chat_id,
+                    request_id = request_id,
+                    actor = ACTOR_OWNER,
+                    outcome = "failed",
+                    reason = "timeout",
+                    detail = "The node did not answer the computer call in time.",
+                )
+                runs.finish_run(
+                    request_id, status = runs.STATUS_FAILED, reason = "timeout"
+                )
+                return (
+                    f"Error: {display_name} did not answer the computer call in time."
+                )
+            continue
+        except TargetUnavailableError as exc:
+            return (
+                f"Error: {display_name} is unavailable ({exc.reason}). "
+                "This chat will not run anywhere else."
+            )
+        except NodeBusyError as exc:
+            return (
+                f"Error: {display_name} is already running {exc.active} "
+                f"command(s) (limit {exc.limit}). Wait for one to finish, "
+                "then try again. This chat will not run anywhere else."
+            )
+        except ChatBusyError as exc:
+            return (
+                f"Error: this chat is already running {exc.active} "
+                f"command(s) on {display_name} (limit {exc.limit} per chat). "
+                "Wait for it to finish, then try again. This chat will not "
+                "run anywhere else."
+            )
+        except RateLimitError as exc:
+            return (
+                f"Error: this chat dispatched too many tool requests to "
+                f"{display_name} (limit {exc.limit} per minute). "
+                f"Retry after {exc.retry_after_ms} ms."
+            )
+        except DuplicateRequestError as exc:
+            return (
+                f"Error: this computer call was already dispatched "
+                f"(run is {exc.existing_status}); it will not run twice."
+            )
+        except ValueError as exc:
+            return f"Error: {exc}"
+        except ConnectionError:
+            return (
+                f"Error: the channel to {display_name} closed during the computer call."
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            return (
+                f"Error: {display_name} did not answer the computer call in time."
+            )
+        except Exception as exc:  # noqa: BLE001 -- a dispatch failure is a visible error
+            return f"Error: the computer call on {display_name} failed: {exc}"
+    if cancelled:
+        _cancel_pending(node_install_id, loop)
+        return "Execution cancelled."
+    if not isinstance(outcome, dict):
+        return f"Error: {display_name} answered the computer call with an invalid result."
+    result = format_remote_computer_result(outcome, node_display_name = display_name)
+    frame = outcome.get("frame") if isinstance(outcome, dict) else None
+    return result + frame_envelope(frame if isinstance(frame, dict) else None)
+
+
 def _cancel_pending(node_install_id: str, loop) -> None:
     """Best-effort cancel of this node's in-flight requests, from a thread."""
     connection = registry.get(node_install_id)
@@ -923,6 +1193,8 @@ __all__ = [
     "cancel_tool_request",
     "check_hub_tier",
     "dispatch_tool_request",
+    "execute_remote_computer_sync",
     "execute_remote_terminal_sync",
+    "format_remote_computer_result",
     "format_remote_tool_result",
 ]

@@ -6657,6 +6657,45 @@ def _loaded_model_type(name, entry = None) -> str:
         return ""
 
 
+def _remote_computer_use_tool(payload) -> "dict | None":
+    """The computer tool for a chat pinned to a remote executor node.
+
+    Offered only when the target node advertises the ``computer`` tool:
+    a node without a working screen backend advertises neither
+    ``screenshot`` nor ``computer``, so the model is never offered work
+    the node cannot do. Never raises: a lookup failure means no tool,
+    and the chat keeps its plain-chat guard.
+    """
+    try:
+        from core.executor import grants_db
+        from core.executor.remote_run import resolve_chat_executor
+        from core.inference.computer_use import computer_tool
+
+        node_id = resolve_chat_executor(getattr(payload, "thread_id", None))
+        if node_id is None:
+            return None
+        for node in grants_db.list_paired_nodes():
+            if node.get("node_install_id") != node_id:
+                continue
+            capabilities = node.get("capabilities") or {}
+            if "computer" not in (capabilities.get("tools") or []):
+                return None
+            node_os = str(capabilities.get("os") or "").lower()
+            os_label = {
+                "darwin": "macOS",
+                "windows": "Windows",
+                "linux": "Linux",
+            }.get(node_os, "the remote computer")
+            return computer_tool(
+                "grid",
+                os_name = f"{os_label} (on the remote node)",
+                shortcut_modifier = "cmd" if node_os == "darwin" else "ctrl",
+            )
+        return None
+    except Exception:  # noqa: BLE001 -- a lookup failure means no remote tool
+        return None
+
+
 def _computer_use_tool(
     payload,
     can_show_and_see: bool,
@@ -6669,6 +6708,16 @@ def _computer_use_tool(
     from core.inference.computer_use.budget import ImageBudget
     from state import computer_use as computer_state
 
+    if can_show_and_see:
+        # A chat pinned to a remote node gets the computer tool from the
+        # node's advertisement, not from this hub's own screen: the hub's
+        # computer-use setting and host checks are about the hub's own
+        # desktop, which a remote call never touches. Coordinates are the
+        # 0–1000 grid — the node maps them against a fresh screenshot of
+        # its own screen at action time.
+        remote = _remote_computer_use_tool(payload)
+        if remote is not None:
+            return remote
     if not (can_show_and_see and policy.offered()):
         # Logged once per reason, since token counts ask as often as the user types.
         global _computer_use_withheld
