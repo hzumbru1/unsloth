@@ -4,9 +4,10 @@
 **Status:** approved for the slice-by-slice build program. Slice 1 (role and
 node identity, machine registry, per-chat target), slice 2 (authenticated
 transport), slice 3 (terminal tool: node execution with folder checks,
-destructive approval bound to the request id, channel autostart) and slice 4
-(permission tiers, node jail, per-node run ceiling) are implemented; audit,
-files, durable runs and the failure matrix are still to come. The design
+destructive approval bound to the request id, channel autostart), slice 4
+(permission tiers, node jail, per-node run ceiling) and slice 5 (audit log
+and per-chat fairness limits) are implemented; files, durable runs and the
+failure matrix are still to come. The design
 doc's original "not approved" line is superseded by the build program.
 Terminal execution reuses Studio's local tool runtime classifiers and shell
 selection on the node, and runs inside the node jail (a static confinement
@@ -306,6 +307,57 @@ future work, not a claim made here.
   in the this-machine panel) is the machine's hard ceiling. A change
   applies to the next request, never to a running one.
 
+### Audit log (built, slice 5)
+
+- One table, `executor_audit`, in each install's `executor.db`, written by
+  `core/executor/audit.py` (record/list only — there is no update or delete
+  path, in code or in any route). Each row carries the event, request id,
+  chat id, node id, actor, timestamp, outcome, reason and a truncated
+  detail. Command output is never stored, only the exit status and
+  duration, so the log stays small and cannot leak a run's output.
+- The hub records what it observes: dispatch, refusals (tier, node busy,
+  chat busy, rate limit, unreachable/revoked/disabled/stale), destructive
+  approvals and denials, progress milestones (first chunk, then each
+  100_000 streamed chars — never every chunk), terminal outcomes
+  (completed/failed/cancelled/rejected), channel connect/refusal/
+  disconnect, tier and ceiling changes, and revokes. The node records its
+  own enforcement locally (every refusal, run start, run outcome) in the
+  same table on its own install, so a denial is traceable even when the
+  channel dies before the rejection reaches the hub. The hub's actor is
+  always the owner (the executor admits no other actor); the node's actor
+  is the hub that sent the request.
+- Owner-readable: `GET /api/executor/audit` (newest first, filterable by
+  node/chat/request/event, page capped at 500) and an Audit log section in
+  the this-machine panel, with a per-machine filter and a refresh button.
+  Recording never raises: a failure to write the log must not fail the
+  dispatch it audits.
+
+### Per-chat fairness and rate limits (built, slice 5)
+
+- On top of the per-node ceiling (slice 4), the hub enforces two
+  per-chat fairness limits, stored on the grant row and set through the
+  same owner-only limits endpoint:
+  - `max_runs_per_chat`, default **1** (1–8): how many runs one chat may
+    hold on a node at once. A generation run is sequential within a chat,
+    so 1 never binds a legitimate turn — it only binds a second,
+    concurrent dispatch for the same chat, from a manual call or a second
+    device driving that chat. Exceeding it fails visibly with reason
+    `chat_busy` (HTTP 409); there is no queue, matching the node ceiling's
+    no-queueing rule.
+  - `chat_requests_per_minute`, default **30** (1–600): how many tool
+    requests one chat may dispatch to a node in a rolling minute. A normal
+    turn uses a handful; a runaway model loop is cut off quickly.
+    Exceeding it fails visibly with reason `rate_limited` (HTTP 429) and
+    a retry-after, never silently. Refused dispatches do not consume rate
+    budget — the check runs after every other gate.
+- The rate window is in-memory: a hub restart resets the counters, which
+  is the safe direction (a restart never carries a stale block forward).
+  The node does not enforce these — fairness is a hub dispatch policy;
+  the node keeps enforcing its own ceiling (`node_busy`) on receipt.
+- Both limits travel with target resolution and are shown in the panel
+  next to the node ceiling and tier; a change applies to the next
+  dispatch, never to a run already going, and is itself an audit row.
+
 ### Security model
 
 Threats and the answer:
@@ -466,8 +518,12 @@ sequence-numbered event: `message.added`, `run.started`, `run.delta`,
    folders and the destructive confirmation; audit rows.
 5. **Tiers** — the three-tier policy engine on the node, the default setting, and
    the confirmation surface on any client. Implemented in slice 4 (2026-12-08):
-   per-grant tiers, the node jail, and the per-node run ceiling; the audit rows
-   in item 4 are still to come.
+   per-grant tiers, the node jail, and the per-node run ceiling. The audit
+   rows named in item 4 and the limits in item 5 of the build program's
+   ordering landed as build-program slice 5 (2026-12-09): the durable audit
+   log on hub and node, the owner-readable audit endpoint and panel view,
+   and the per-chat run cap and dispatch rate limit on top of the per-node
+   ceiling.
 6. **Durable runs** — reattach, replay, notify on completion, interrupted-run
    handling after a hub restart.
 7. **Files between machines** — chunked transfer with hashes, resume, caps,
@@ -570,5 +626,5 @@ which Full access gives up by definition.
 
 ## Approval
 
-Approved for the slice-by-slice build program (2026-12-08). Slices 1–4
+Approved for the slice-by-slice build program (2026-12-08). Slices 1–5
 are implemented; the remaining slices follow the same program.
