@@ -119,6 +119,42 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_executor_audit_request "
         "ON executor_audit (request_id, ts_ms DESC, id DESC)"
     )
+    # Durable executor runs (see core.executor.runs): one row per
+    # dispatched terminal run, with the output streamed so far and the
+    # terminal outcome. A run survives the client closing, the channel
+    # dropping and the hub restarting; startup reconciliation settles
+    # any row still "running" as interrupted.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS executor_runs (
+            request_id TEXT PRIMARY KEY,
+            chat_id TEXT,
+            node_install_id TEXT,
+            tool TEXT,
+            command TEXT,
+            working_folder TEXT,
+            approved INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            reason TEXT,
+            output TEXT NOT NULL DEFAULT '',
+            output_chars INTEGER NOT NULL DEFAULT 0,
+            exit_code INTEGER,
+            duration_ms INTEGER,
+            truncated INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            completed_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_executor_runs_chat "
+        "ON executor_runs (chat_id, created_at DESC, request_id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_executor_runs_node_status "
+        "ON executor_runs (node_install_id, status)"
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS paired_hubs (

@@ -1113,6 +1113,21 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         _lifespan_log.warning("chat generation lease sweeper failed to start: %s", exc)
 
+    # Executor runs are install-wide, not per-account: a run still in
+    # flight when the hub went down gets the definitive outcome
+    # "interrupted", with an audit row each. Nothing is re-executed.
+    try:
+        from core.executor.runs import reconcile_interrupted_runs
+        interrupted_runs = reconcile_interrupted_runs()
+        if interrupted_runs:
+            _lifespan_log.warning(
+                "Marked %s interrupted executor run(s) after restart: %s.",
+                len(interrupted_runs),
+                interrupted_runs,
+            )
+    except Exception as exc:
+        _lifespan_log.warning("executor run reconciliation failed at startup: %s", exc)
+
     # Stops the runs whose owner asked for them to end with the tab, once no tab follows them.
     from state import unattended_runs as _unattended_runs
 

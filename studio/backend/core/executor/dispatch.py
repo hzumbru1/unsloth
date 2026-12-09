@@ -16,6 +16,13 @@ tool loops (which must not import route modules) can call it. The flow:
    deadline plus a short grace window for a late result;
 4. ``tool_progress`` frames stream to ``on_progress`` as they arrive.
 
+Every dispatch is also a durable run (see ``core.executor.runs``): the
+record is created once the dispatch is past every gate, appended to as
+progress frames arrive, and closed with the terminal outcome — so a run
+survives the client closing, the channel dropping and the hub restarting,
+and reopening the chat reattaches to the record and replays its output
+instead of re-running the command.
+
 The synchronous wrapper exists for the tool loops, which execute tools on
 worker threads: it drives the dispatch on the event loop the channel was
 registered on and polls the caller's cancel event while waiting, sending
@@ -31,7 +38,7 @@ import time
 import uuid
 from typing import Callable
 
-from core.executor import audit
+from core.executor import audit, runs
 from core.executor.channel import (
     registry,
     tool_request_envelope,
@@ -355,12 +362,26 @@ async def dispatch_tool_request(
         raise
     if request_id is None:
         request_id = uuid.uuid4().hex
+    # The durable run record: created once the dispatch is past every
+    # gate, so every run the node is asked to run has a record to
+    # reattach to — and a refused dispatch never leaves one behind.
+    runs.create_run(
+        request_id = request_id,
+        chat_id = chat_id,
+        node_install_id = node_install_id,
+        tool = tool,
+        command = str((args or {}).get("command") or "") if tool == "terminal" else "",
+        working_folder = working_folder,
+        approved = approved,
+    )
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     connection.pending[request_id] = future
     # Progress milestones, not every chunk: the first streamed text, then
     # each 100_000-char boundary crossed. The callback still forwards
-    # every chunk to the chat; only the audit row is throttled.
+    # every chunk to the chat; only the audit row is throttled. The run
+    # record, unlike the audit row, takes every chunk: it is the replay
+    # source when the chat is reopened, so no streamed text may be lost.
     progress_chars = 0
     next_milestone = 0
 
@@ -368,6 +389,7 @@ async def dispatch_tool_request(
         nonlocal progress_chars, next_milestone
         if on_progress is not None:
             on_progress(text)
+        runs.append_output(request_id, text)
         progress_chars += len(text)
         if progress_chars >= next_milestone:
             audit.record_event(
@@ -383,22 +405,43 @@ async def dispatch_tool_request(
                 progress_chars // audit.PROGRESS_MILESTONE_CHARS + 1
             ) * audit.PROGRESS_MILESTONE_CHARS
 
-    if on_progress is not None:
-        connection.progress[request_id] = _milestone_progress
+    # The progress callback is registered whether or not the caller
+    # streams: the run record takes every chunk either way, so a run
+    # that finishes while nobody watches still replays its output.
+    connection.progress[request_id] = _milestone_progress
     # The slot was claimed above (acquire_run_slot); it is released in the
     # finally below, whether the request answers, times out, or fails.
     try:
-        await connection.websocket.send_json(
-            tool_request_envelope(
-                request_id = request_id,
-                chat_id = chat_id,
-                tool = tool,
-                args = args,
-                deadline_ms = deadline_ms,
-                working_folder = working_folder,
-                approved = approved,
+        try:
+            await connection.websocket.send_json(
+                tool_request_envelope(
+                    request_id = request_id,
+                    chat_id = chat_id,
+                    tool = tool,
+                    args = args,
+                    deadline_ms = deadline_ms,
+                    working_folder = working_folder,
+                    approved = approved,
+                )
             )
-        )
+        except Exception:
+            # The envelope never went out: the channel died between the
+            # checks above and the send. The run ends here, failed, so it
+            # is never left "running" with nothing to answer it.
+            audit.record_event(
+                audit.EVENT_FAILED,
+                node_install_id = node_install_id,
+                chat_id = chat_id,
+                request_id = request_id,
+                actor = ACTOR_OWNER,
+                outcome = "failed",
+                reason = "channel_closed",
+                detail = "The node channel closed before the tool request was sent.",
+            )
+            runs.finish_run(
+                request_id, status = runs.STATUS_FAILED, reason = "channel_closed"
+            )
+            raise
         audit.record_event(
             audit.EVENT_TOOL_REQUEST,
             node_install_id = node_install_id,
@@ -424,6 +467,9 @@ async def dispatch_tool_request(
                 reason = "timeout",
                 detail = "The node did not answer the tool request in time.",
             )
+            runs.finish_run(
+                request_id, status = runs.STATUS_FAILED, reason = "timeout"
+            )
             raise
         except ConnectionError:
             audit.record_event(
@@ -435,6 +481,9 @@ async def dispatch_tool_request(
                 outcome = "failed",
                 reason = "channel_closed",
                 detail = "The node channel closed during the tool request.",
+            )
+            runs.finish_run(
+                request_id, status = runs.STATUS_FAILED, reason = "channel_closed"
             )
             raise
         _record_terminal_outcome(
@@ -451,12 +500,14 @@ async def dispatch_tool_request(
 def _record_terminal_outcome(
     outcome: dict, node_install_id: str, chat_id: str, request_id: str
 ) -> None:
-    """One audit row for a terminal answer from the node.
+    """One audit row for a terminal answer from the node, and the run's close.
 
     ``completed`` for a run that finished, ``failed`` for a run that
     errored or timed out, ``cancelled`` for a stopped run, ``rejected``
     with the node's reason when it refused to run at all. The detail
-    carries the exit status and duration, never the output.
+    carries the exit status and duration, never the output. The run
+    record closes with the same outcome, carrying the exit status and
+    the node's full output (authoritative over any streamed prefix).
     """
     status = outcome.get("status")
     if status == "rejected":
@@ -470,13 +521,25 @@ def _record_terminal_outcome(
             reason = outcome.get("reason"),
             detail = outcome.get("detail") or "",
         )
+        runs.finish_run(
+            request_id,
+            status = runs.STATUS_REJECTED,
+            reason = outcome.get("reason"),
+            output = outcome.get("output") or "",
+        )
         return
     if outcome.get("cancelled"):
         event, result = audit.EVENT_CANCELLED, "cancelled"
+        run_status = runs.STATUS_CANCELLED
+        run_reason = "cancelled"
     elif status == "ok" and not outcome.get("timed_out"):
         event, result = audit.EVENT_COMPLETED, "completed"
+        run_status = runs.STATUS_COMPLETED
+        run_reason = None
     else:
         event, result = audit.EVENT_FAILED, "failed"
+        run_status = runs.STATUS_FAILED
+        run_reason = "timed_out" if outcome.get("timed_out") else "error"
     detail = f"Exit code {outcome.get('exit_code')}."
     if outcome.get("duration_ms") is not None:
         detail += f" Duration {outcome.get('duration_ms')} ms."
@@ -490,6 +553,15 @@ def _record_terminal_outcome(
         actor = ACTOR_OWNER,
         outcome = result,
         detail = detail,
+    )
+    runs.finish_run(
+        request_id,
+        status = run_status,
+        reason = run_reason,
+        exit_code = outcome.get("exit_code"),
+        duration_ms = outcome.get("duration_ms"),
+        output = outcome.get("output") or "",
+        truncated = bool(outcome.get("truncated")),
     )
 
 
@@ -657,6 +729,14 @@ def execute_remote_terminal_sync(
                     outcome = "failed",
                     reason = "timeout",
                     detail = "The node did not answer the terminal call in time.",
+                )
+                # The dispatch's own timeout normally fires first and
+                # closes the run; this is the safety net for the wait
+                # expiring first, so the run is never left "running".
+                # finish_run only moves a run still running, so a run
+                # the dispatch already closed is untouched.
+                runs.finish_run(
+                    request_id, status = runs.STATUS_FAILED, reason = "timeout"
                 )
                 return (
                     f"Error: {display_name} did not answer the terminal call in time."
