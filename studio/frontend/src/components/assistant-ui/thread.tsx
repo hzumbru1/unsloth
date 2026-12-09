@@ -564,6 +564,7 @@ import { useRemotePlainChat } from "@/features/chat/remote-plain-chat";
 import { RemotePlainChatNotice } from "@/features/chat/remote-plain-chat-notice";
 import { ExecutorTargetBar } from "@/features/chat/executor-target-bar";
 import { ExecutorFileTransfer } from "@/features/chat/executor-file-transfer-bar";
+import { ExecutorRuns } from "@/features/chat/executor-runs-bar";
 import { useRemoteExecutorTarget } from "@/features/chat/executor-target";
 import { useIsMobile } from "@/hooks/use-mobile";
 import {
@@ -6466,6 +6467,7 @@ const Composer: FC<{
       ) : null}
       <ExecutorTargetBar threadId={referenceThreadId} />
       <ExecutorFileTransfer threadId={referenceThreadId} />
+      <ExecutorRuns threadId={referenceThreadId} />
       {!isDictating ? attachments : null}
       {!isDictating ? <ComposerDraftPreview text={composerText} /> : null}
       <div

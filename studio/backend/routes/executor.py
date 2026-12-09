@@ -31,7 +31,7 @@ from starlette.background import BackgroundTask
 
 from auth import policy
 from auth.authentication import get_current_subject, require_ui_session
-from core.executor import audit, grants_db
+from core.executor import audit, grants_db, runs
 from core.executor import transfers as executor_transfers
 from core.executor.capabilities import EXECUTOR_PROTOCOL_VERSION, node_capabilities
 from core.executor.channel import (
@@ -267,6 +267,40 @@ class FileDownloadPayload(BaseModel):
 
 class TransferCancelResponse(BaseModel):
     cancelled: bool
+
+
+class ExecutorRunResponse(BaseModel):
+    """One durable executor run.
+
+    ``output`` is the streamed output recorded so far. The list endpoint
+    returns a preview of it (see ``output_preview``); the single-run
+    endpoint returns the whole stored output. ``output_chars`` is always
+    the full stored length.
+    """
+
+    request_id: str
+    chat_id: str | None = None
+    node_install_id: str | None = None
+    tool: str | None = None
+    command: str | None = None
+    working_folder: str | None = None
+    approved: bool = False
+    status: str
+    reason: str | None = None
+    output: str = ""
+    output_chars: int = 0
+    output_preview: bool = False
+    exit_code: int | None = None
+    duration_ms: int | None = None
+    truncated: bool = False
+    created_at: int | None = None
+    updated_at: int | None = None
+    completed_at: int | None = None
+
+
+class ExecutorRunsResponse(BaseModel):
+    runs: list[ExecutorRunResponse]
+    count: int
 
 
 class RevokedResponse(BaseModel):
@@ -1013,6 +1047,59 @@ async def cancel_file_transfer(
         node_install_id, transfer_id
     )
     return {"cancelled": cancelled}
+
+
+@router.get("/runs", response_model = ExecutorRunsResponse)
+def list_executor_runs(
+    chat_id: str | None = Query(default = None),
+    node_install_id: str | None = Query(default = None),
+    status: str | None = Query(default = None),
+    limit: int = Query(default = 20, ge = 1, le = 50),
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Durable executor runs for a chat (or a node), newest first.
+
+    This is the reattach surface: reopening a chat loads its runs and
+    replays the output recorded so far, then polls while any run is
+    still active — the record, not a second dispatch, is the source, so
+    reattaching never re-runs the command and never duplicates output.
+    The ``output`` of each run is a preview (8_000 chars); the
+    single-run endpoint returns the whole stored output. A run that
+    finished while nobody was watching reads here with its outcome.
+    """
+    found = runs.list_runs(
+        chat_id = chat_id,
+        node_install_id = node_install_id,
+        status = status,
+        limit = limit,
+    )
+    entries = [
+        {
+            **run,
+            "output_preview": run["output_chars"] > len(run["output"]),
+        }
+        for run in found
+    ]
+    return {"runs": entries, "count": len(entries)}
+
+
+@router.get("/runs/{request_id}", response_model = ExecutorRunResponse)
+def read_executor_run(
+    request_id: str,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """One durable executor run, with its whole stored output.
+
+    Unknown request ids are 404. A run still ``running`` keeps growing
+    as its progress frames arrive; polling this endpoint reattaches to
+    it and continues streaming from the record, without re-running it.
+    """
+    record = runs.get_run(request_id)
+    if record is None:
+        raise HTTPException(status_code = 404, detail = "Executor run not found.")
+    return {**record, "output_preview": False}
 
 
 @router.get("/audit", response_model = AuditResponse)
