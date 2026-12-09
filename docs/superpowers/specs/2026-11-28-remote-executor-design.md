@@ -8,7 +8,8 @@ destructive approval bound to the request id, channel autostart), slice 4
 (permission tiers, node jail, per-node run ceiling), slice 5 (audit log
 and per-chat fairness limits) and slice 6 (files between machines:
 chunked transfer with hashes, resume and caps) are implemented; durable
-runs and the failure matrix are still to come. The design
+runs are implemented as build-program slice 7 (2026-12-09); the failure
+matrix is still to come. The design
 doc's original "not approved" line is superseded by the build program.
 Terminal execution reuses Studio's local tool runtime classifiers and shell
 selection on the node, and runs inside the node jail (a static confinement
@@ -539,7 +540,7 @@ sequence-numbered event: `message.added`, `run.started`, `run.delta`,
 - Changing a project's target does not move files; it changes where the next
   action runs, and the chat says so.
 
-### Durable runs
+### Durable runs (built, slice 7, 2026-12-09)
 
 - Runs are hub-owned records with their events, which the backend already does
   for generation runs. Closing every client does not stop a run.
@@ -548,6 +549,43 @@ sequence-numbered event: `message.added`, `run.started`, `run.delta`,
 - If a run finishes with no client watching, the desktop shows a notification.
 - If the hub restarts, unfinished runs are marked interrupted. The node kills its
   process group when the channel drops, so nothing keeps running headless.
+
+As built: one row per dispatched terminal run in `executor_runs` (in the
+install's `executor.db`, `core/executor/runs.py`), created by the dispatch
+once it is past every gate — a refused dispatch leaves no record — and
+appended to as progress frames arrive (the progress callback is registered
+even when the caller does not stream, so a run that finishes unwatched
+still records its output; the node's result output is authoritative over
+any streamed prefix). The row carries the request id, chat id, node,
+command, working folder, approval, status, streamed output so far (capped
+at the node's 400_000-char bound), exit status, duration and the named
+reason for a terminal failure (`timeout`, `channel_closed`, ...). The
+terminal transition happens only from `running`, so a late result cannot
+overwrite an outcome reconciliation already settled. Reattach is to the
+hub record, through `GET /api/executor/runs?chat_id=...` (output preview,
+8_000 chars) and `GET /api/executor/runs/{request_id}` (whole stored
+output): reopening the chat loads its runs and replays them, then polls
+while any run is active, so the row keeps streaming without a second
+dispatch — reattach replays, it never re-runs the command, because no
+code path re-sends a tool request for an existing request id, and the
+node still refuses a repeated request id. Completion while nobody watches
+reads in the chat's run row (status, exit code or named reason) and in the
+audit log, which carries the same terminal outcome. On startup the hub
+reconciles runs still `running` to `interrupted` with reason `hub_restart`
+(`reconcile_interrupted_runs`, called from the lifespan next to the
+generation-run reconciliation), one audit row each, and never re-executes
+them. The node side is unchanged: it still kills its process group when
+the channel drops.
+
+Deviation from the doc's sketch, recorded: there is no node-side
+reattach protocol and no grace period for a run to survive a channel
+drop on the node — the node kills the run when the channel drops, so a
+reconnect finds no live node-side run to resume, and the hub marks the
+run failed (`channel_closed`) with the output streamed so far. Keeping a
+run alive across a drop for reattach is future work for the failure/UX
+matrix slice. There is also no desktop notification for a run that
+finishes unwatched: the completion is surfaced in the chat's run row and
+the audit log, which is what the web UI can show today.
 
 ## Implementation slices
 
@@ -571,7 +609,12 @@ sequence-numbered event: `message.added`, `run.started`, `run.delta`,
    and the per-chat run cap and dispatch rate limit on top of the per-node
    ceiling.
 6. **Durable runs** — reattach, replay, notify on completion, interrupted-run
-   handling after a hub restart.
+   handling after a hub restart. Implemented as build-program slice 7
+   (2026-12-09): persisted run records in `executor_runs`, reattach/replay
+   through the runs endpoints and a run row in the chat, completion surfaced
+   in the chat and the audit log, startup reconciliation to `interrupted`
+   with reason `hub_restart`. See "Durable runs" above for the deviation
+   (no node-side reattach protocol; no desktop notification).
 7. **Files between machines** — chunked transfer with hashes, resume, caps,
    progress. Implemented as build-program slice 6 (2026-12-09), ahead of
    durable runs: 256 KiB chunks with per-chunk and whole-file SHA-256,
@@ -677,5 +720,5 @@ which Full access gives up by definition.
 
 ## Approval
 
-Approved for the slice-by-slice build program (2026-12-08). Slices 1–5
+Approved for the slice-by-slice build program (2026-12-08). Slices 1–7
 are implemented; the remaining slices follow the same program.
