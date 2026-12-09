@@ -9,16 +9,20 @@ destructive approval bound to the request id, channel autostart), slice 4
 and per-chat fairness limits) and slice 6 (files between machines:
 chunked transfer with hashes, resume and caps) are implemented; durable
 runs are implemented as build-program slice 7 (2026-12-09), the
-failure/UX matrix as build-program slice 8 (2026-12-09), and computer
-use / screen frames as build-program slice 9 (2026-12-09) — the last
+failure/UX matrix as build-program slice 8 (2026-12-09), computer
+use / screen frames as build-program slice 9 (2026-12-09), and the
+kernel sandbox as build-program slice 10 (2026-12-09) — the last
 unbuilt executor capability in the design's "Later" list. The design
 doc's original "not approved" line is superseded by the build program.
 Terminal execution reuses Studio's local tool runtime classifiers and shell
 selection on the node, and runs inside the node jail (a static confinement
-scan plus a scrubbed child environment — see "Node jail" below), not the
-kernel OS sandbox: that sandbox is built around a local session's project
-folder and its grant model refuses the home folder, which is the node's
-default working folder. Destructive approval travels bound to the request
+scan plus a scrubbed child environment — see "Node jail" below) **and**,
+at the default level, inside Studio's local kernel OS sandbox
+(`os_sandbox` — bubblewrap on Linux, Seatbelt/`sandbox-exec` on macOS,
+MXC process container on Windows — see "Kernel sandbox" below). The
+policy jail stays as defense-in-depth, but the sandbox is now the real
+enforcement: a runtime-computed path escape the static scan cannot see is
+stopped by the kernel, not by the scan. Destructive approval travels bound to the request
 id in the `tool_request` frame itself, rather than a separate
 `confirm_response` frame: the hub classifies with the same shared code
 before dispatching, shows the existing Allow/Deny card, and the node
@@ -296,11 +300,71 @@ A command that builds a path at runtime (`python -c` opening a path
 assembled from pieces, `$(...)` expansions) can still reach outside the
 folder, and reads of system paths are allowed because the shell needs them
 to run. The restricted tier refuses reads outside the folder at the policy
-layer; the jail does not try to. The local kernel confinement
-(`os_sandbox` bwrap/sandbox-exec launch) is not wired in: its grant model
-refuses the home folder — the node's default working folder — and it is
-built around a local session's project folder, not a node's. Wiring it is
-future work, not a claim made here.
+layer; the jail does not try to. That gap is why the kernel sandbox below
+is the real enforcement and the jail is defense-in-depth: the scan stops
+what it can see, the sandbox stops the rest.
+
+### Kernel sandbox (built, slice 10)
+
+Node-side terminal runs execute inside Studio's local kernel/OS
+confinement (`core.inference.os_sandbox`, the same machinery local
+terminal runs use), via `core/executor/sandbox.py` and the
+`sandbox_level` parameter of `core/executor/terminal.py`'s `run_terminal`:
+
+- **Levels.** `high` (default) — the OS sandbox is required
+  (`requested_mode="required"`); a run that cannot enter it is refused,
+  never run unsandboxed. `low` — no OS sandbox, policy jail only, recorded
+  honestly as `os_isolated: false`. `off` — no OS sandbox and no policy
+  jail, honoured only when the grant's tier is `full`; any other tier
+  clamps back to `high`, fail-closed. The blocklist and the destructive
+  Allow/Deny gate still apply at every level.
+- **Whose level it is.** The level is the node's own policy, stored in
+  `node_policy.json` and owner-settable on the node (`GET`/`PUT
+  /api/executor/sandbox`, owner-only, audited as
+  `sandbox_level_changed`). The hub cannot raise it: the node advertises
+  its configured and effective level in its hello and status, the hub
+  may lower the effective level for one grant, and the node re-enforces
+  the effective level on receipt.
+- **Capability advertisement and refusal.** The node advertises its
+  sandbox capability (backend, availability, reason, configured and
+  effective level) in its capability advertisement, next to
+  screenshot/computer. The hub refuses a dispatch to a node advertising
+  `high` with no working backend (reason `sandbox_unavailable`, audited,
+  no run record); the node re-enforces on receipt with a fresh probe,
+  so the advertisement is a fast path, never the authority. A node that
+  does not advertise sandbox capability at all is allowed through and
+  the node enforces on receipt. A run is never silently downgraded to
+  unsandboxed.
+- **Recording.** Every run records its sandbox level, backend, and
+  whether OS confinement was active (`sandbox_level`,
+  `sandbox_backend`, `os_isolated` on `executor_runs`, carried into the
+  run record and the audit detail); the machine panel surfaces the
+  node's sandbox capability/level and the run row shows the run's
+  sandbox line. A failed launch is a named refusal
+  (`sandbox_unavailable`, `sandbox_workdir_unsafe`,
+  `sandbox_build_failed`), and a dead launcher (the sandbox wrapper
+  exiting before the command) is refused rather than reported as the
+  command's own failure.
+- **What the sandbox confines.** The working folder, via the local
+  sandbox's workdir validation: the folder is scanned (50,000 entries /
+  5.0s budget) and a scan overrun refuses the run in `required` mode;
+  a working folder containing a nested host mount is refused, because
+  the mount would be a hole in the confinement — so a node whose working
+  folder contains nested mounts must pick a folder without them, or set
+  its level to `low` explicitly. A working folder that is the whole home
+  confines writes to the home, not to a project subfolder; the local
+  grant model refuses the home only as an *additional* granted path.
+
+Deviations and limits, stated plainly: the sandbox does not confine
+the network (it shares the host network namespace; there is no egress
+proxy on the node), so network behaviour is still the tier's business.
+Computer-use actions are not OS-sandboxed — a pointer/keyboard action
+runs through the local computer-use backend, not a shell, so there is
+no subprocess to confine; they are gated by tier and approval instead.
+Only Linux (bubblewrap) is verified in this VM: the macOS Seatbelt and
+Windows MXC backends are wired through the same local machinery but
+have not been exercised on a node, and must be verified on a real
+machine of each OS before they are claimed.
 
 ### Per-node run ceiling (built, slice 4)
 
@@ -775,8 +839,10 @@ captured at action time, and the model should screenshot first (the
 tool description says so). There is no per-chat app-allow list on the
 node — the grant tier is the allow list — and no node-side grace period:
 a channel drop ends the wait, the current backend call finishes, and
-no further action runs. The kernel sandbox stays unwired: the node jail
-is still a policy jail (see "Node jail" above).
+no further action runs. Computer-use actions are not OS-sandboxed: a
+pointer/keyboard action runs through the local computer-use backend,
+not a shell, so there is no subprocess to confine — they are gated by
+tier and approval instead (see "Kernel sandbox" above).
 
 ## Decisions left to the builder
 
@@ -861,8 +927,7 @@ which Full access gives up by definition.
 
 ## Approval
 
-Approved for the slice-by-slice build program (2026-12-08). Slices 1–9
-are implemented. What remains is the kernel-sandbox wiring (the node jail
-stays a policy jail), a node file browser, version negotiation beyond
+Approved for the slice-by-slice build program (2026-12-08). Slices 1–10
+are implemented. What remains is a node file browser, version negotiation beyond
 refusing a mismatch — and the live two-machine pairing test, still
 parked, which gates upstreaming.
