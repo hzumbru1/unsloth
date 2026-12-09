@@ -2,10 +2,20 @@
 
 **Date:** 2026-11-28
 **Status:** approved for the slice-by-slice build program. Slice 1 (role and
-node identity, machine registry, per-chat target) and slice 2 (authenticated
-transport) are implemented; terminal, tiers, audit, files, durable runs and
-the failure matrix are still to come. The design doc's original "not approved"
-line is superseded by the build program.
+node identity, machine registry, per-chat target), slice 2 (authenticated
+transport) and slice 3 (terminal tool: node execution with folder checks,
+destructive approval bound to the request id, channel autostart) are
+implemented; tiers, audit, files, durable runs and the failure matrix are
+still to come. The design doc's original "not approved" line is superseded
+by the build program. Terminal execution reuses Studio's local tool runtime
+classifiers and shell selection on the node, but does NOT run inside the OS
+sandbox jail — that jail is built around a local session's project folder
+and confinement, neither of which exists on a node; the sandbox and the
+permission tiers are the next slice's work. Destructive approval travels
+bound to the request id in the `tool_request` frame itself, rather than a
+separate `confirm_response` frame: the hub classifies with the same shared
+code before dispatching, shows the existing Allow/Deny card, and the node
+re-classifies and enforces.
 **Builds on:** `2026-11-26-desktop-remote-pairing-design.md` (pairing, profiles,
 verified hub origins, plain-chat boundary) and the mesh node inventory.
 
