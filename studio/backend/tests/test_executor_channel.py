@@ -270,6 +270,17 @@ def test_tool_request_envelope_shape():
     assert envelope["request_id"] == "r1"
     assert envelope["args"] == {"command": "ls"}
     assert envelope["deadline_ms"] == NOW + 30_000
+    # The approval travels bound to the request id; the node refuses a
+    # destructive call unless the frame carries it.
+    assert envelope["approved"] is False
+    assert tool_request_envelope(
+        request_id = "r1",
+        chat_id = "c1",
+        tool = "terminal",
+        args = {"command": "ls"},
+        deadline_ms = NOW + 30_000,
+        approved = True,
+    )["approved"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -487,7 +498,9 @@ class _FakeWebSocket:
 
     async def recv(self):
         if not self._inbound:
-            raise asyncio.CancelledError("no more inbound frames")
+            # No more scripted frames: stay open until the driver cancels,
+            # so a run started by the last frame can finish and answer.
+            await asyncio.sleep(3600)
         return self._inbound.pop(0)
 
 
@@ -525,7 +538,7 @@ def test_node_client_hello_is_signed_and_acknowledged(monkeypatch):
     assert channel.connected is False  # cancelled after the ack
 
 
-def test_node_client_rejects_tool_requests_as_not_implemented(monkeypatch):
+def test_node_client_executes_a_terminal_tool_request(monkeypatch):
     _fake_identity(monkeypatch)
     channel = NodeChannel("http://hub:8787", HUB_ID)
     ack = json.dumps(
@@ -537,7 +550,7 @@ def test_node_client_rejects_tool_requests_as_not_implemented(monkeypatch):
             "request_id": "req-1",
             "chat_id": "chat-1",
             "tool": "terminal",
-            "args": {"command": "ls"},
+            "args": {"command": "echo hello-from-node"},
             "deadline_ms": int(time.time() * 1000) + 30_000,
         }
     )
@@ -545,7 +558,13 @@ def test_node_client_rejects_tool_requests_as_not_implemented(monkeypatch):
 
     async def drive():
         task = asyncio.create_task(channel.run_connection(fake))
-        await asyncio.sleep(0.1)
+        # The first run imports the local tool runtime lazily, which is
+        # slow; wait for the result rather than a fixed sleep.
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if any(f["type"] == "tool_result" for f in fake.sent):
+                break
+            await asyncio.sleep(0.05)
         task.cancel()
         try:
             await task
@@ -555,7 +574,13 @@ def test_node_client_rejects_tool_requests_as_not_implemented(monkeypatch):
     asyncio.run(drive())
     sent_types = [(f["type"], f.get("request_id"), f.get("reason")) for f in fake.sent]
     assert ("tool_ack", "req-1", None) in sent_types
-    assert ("tool_reject", "req-1", "not_implemented") in sent_types
+    results = [f for f in fake.sent if f["type"] == "tool_result"]
+    assert len(results) == 1
+    result = results[0]
+    assert result["request_id"] == "req-1"
+    assert result["status"] == "ok"
+    assert result["exit_code"] == 0
+    assert "hello-from-node" in result["output"]
 
 
 def test_node_client_deduplicates_a_repeated_request_id(monkeypatch):
@@ -721,7 +746,8 @@ def test_live_wire_node_to_hub(tmp_studio_root):
                         break
                     await asyncio.sleep(0.05)
                 assert channel.connected, "node channel did not connect"
-                # Dispatch a tool request over HTTP; the node answers ack+reject.
+                # Dispatch a tool request over HTTP; the node runs it in its
+                # terminal and answers ack + result.
                 # The POST runs in a thread: a blocking httpx call on this
                 # loop would starve the node client running on the same loop.
                 def _dispatch():
@@ -732,6 +758,7 @@ def test_live_wire_node_to_hub(tmp_studio_root):
                             json = {
                                 "chat_id": "chat-1",
                                 "tool": "terminal",
+                                "args": {"command": "echo hello-from-node"},
                                 "deadline_ms": int(time.time() * 1000) + 30_000,
                             },
                         )
@@ -739,8 +766,9 @@ def test_live_wire_node_to_hub(tmp_studio_root):
                 response = await asyncio.to_thread(_dispatch)
                 assert response.status_code == 200, response.text
                 body = response.json()
-                assert body["status"] == "rejected"
-                assert body["reason"] == "not_implemented"
+                assert body["status"] == "ok"
+                assert body["exit_code"] == 0
+                assert "hello-from-node" in body["output"]
                 assert body["acknowledged"] is True
                 # The heartbeat path refreshed last_seen past the pair time.
                 node = next(
