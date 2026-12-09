@@ -8,8 +8,8 @@ destructive approval bound to the request id, channel autostart), slice 4
 (permission tiers, node jail, per-node run ceiling), slice 5 (audit log
 and per-chat fairness limits) and slice 6 (files between machines:
 chunked transfer with hashes, resume and caps) are implemented; durable
-runs are implemented as build-program slice 7 (2026-12-09); the failure
-matrix is still to come. The design
+runs are implemented as build-program slice 7 (2026-12-09) and the
+failure/UX matrix as build-program slice 8 (2026-12-09). The design
 doc's original "not approved" line is superseded by the build program.
 Terminal execution reuses Studio's local tool runtime classifiers and shell
 selection on the node, and runs inside the node jail (a static confinement
@@ -389,8 +389,9 @@ Threats and the answer:
   hub does not retry automatically.
 - Grant revoked mid-run: the node kills the process group and returns an error.
 - Target changed mid-run: the running action stays on its original node.
-- Result timeout: the hub shows a timeout and keeps listening for a late result
-  for a bounded window, labelling it as late.
+- Result timeout: the hub shows a timeout; a result arriving after the
+  run settled is audited as a late result and discarded, never applied
+  to the settled run.
 
 ## Data model (sketch)
 
@@ -587,6 +588,66 @@ matrix slice. There is also no desktop notification for a run that
 finishes unwatched: the completion is surfaced in the chat's run row and
 the audit log, which is what the web UI can show today.
 
+### Failure/UX matrix (built, slice 8, 2026-12-09)
+
+One named, visible outcome for every failure mode — in the chat (run row
+with the named reason, or the model-facing error string), the audit log,
+and the run record, where each applies. No silent failures, no fallback
+to local execution or another machine, no run ever re-executed silently.
+
+- **Node offline at request time:** the dispatch is refused before
+  anything is sent (`unreachable`, or `unknown` / `revoked` / `disabled` /
+  `stale` from target resolution); the endpoint names the node and the
+  reason, the model-facing error names both, and the audit log carries
+  the refusal. No run record is left behind — a refused dispatch is not
+  a run.
+- **Node disconnects mid-run:** the channel close fails the pending
+  dispatch; the run closes failed/`channel_closed` with the output
+  streamed so far kept, and the audit log carries the same reason. The
+  node kills the process group when the channel drops, so nothing keeps
+  running headless; a reconnect never resumes the run.
+- **Grant revoked mid-run:** revoking through the API closes the node's
+  live channel now (not at the next heartbeat) and cancels the run on
+  the node; the hub closes the run failed/`revoked` with the output so
+  far, and the audit log carries both the revoke and the failed run. A
+  node whose hello is refused as revoked stops reconnecting instead of
+  retrying the dead grant forever; a node-side revoke already stopped
+  its channel and killed its runs.
+- **Target changed mid-run:** the running run keeps the executor its
+  generation run pinned at creation; the switch applies to the next run
+  only, and the chat's run row says so while a run is in flight.
+- **Timeout:** a run that exceeds its deadline is killed on the node
+  (process group) and closes failed/`timeout` with the output so far —
+  one name for the timeout whichever side observed it (the node's
+  `timed_out` answer and the hub giving up waiting both close as
+  `timeout`). The user sees the timeout in the run row and in the
+  model-facing error, not a generic failure.
+- **Late result:** a terminal answer arriving after the run settled is
+  audited as a late result and discarded; it never overwrites the
+  settled outcome or the recorded output. An answer for an unknown
+  request id is an orphan and is dropped without an audit row.
+- **Two devices racing:** a repeated request id is refused as
+  `duplicate_request` (409) naming the existing run's status — the
+  run-record insert is the atomic serialization point for two
+  dispatches that pass the first read together, and the node still
+  dedupes repeated ids itself. A second concurrent send to the same
+  chat is refused `chat_busy` by the per-chat cap. An approval resolved
+  twice keeps the first decision: the second device gets a visible 404,
+  "No pending tool call confirmation", and the decision cannot flip.
+
+Deviations from the doc's sketch, recorded: the sketch said a late
+result is "shown in the UI, labelled with its node". As built, the late
+result is audit-only: the chat keeps showing the settled outcome (the
+timeout), and nothing is appended to the model's conversation — an
+orphan tool result would corrupt the next turn, which the design itself
+forbids. A racing duplicate that loses at the run-record insert has
+already passed the rate check, so it consumes one dispatch of the
+chat's per-minute budget; refused dispatches otherwise never consume
+budget. The node's output reader releases text in 4 KiB chunks, so a
+command that prints less than that before a long sleep streams nothing
+mid-run; its output still arrives whole in the terminal result, and the
+run record keeps whatever streamed so far.
+
 ## Implementation slices
 
 1. **Role and node identity** — first-run choice of main vs node, stored with the
@@ -627,7 +688,8 @@ the audit log, which is what the web UI can show today.
 9. **Per-chat target in the UI** — picker, persistence, "no executor" default,
    visible label in the transcript, failure states.
 10. **Failure/UX matrix** — offline, revoked, mid-run switch, timeout, late
-    result, two devices racing a send or an approval.
+    result, two devices racing a send or an approval. Implemented as
+    build-program slice 8 (2026-12-09). See "Failure/UX matrix" above.
 
 ## Later, named so they are not forgotten
 
