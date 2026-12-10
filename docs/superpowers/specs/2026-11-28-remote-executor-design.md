@@ -366,6 +366,39 @@ Windows MXC backends are wired through the same local machinery but
 have not been exercised on a node, and must be verified on a real
 machine of each OS before they are claimed.
 
+### Node working folders (built, post-slice-10 fix)
+
+Which folders a node will run in is the node's own policy, stored in
+`share/executor/folders.json` and enforced by
+`resolve_working_folder` in `core/executor/terminal.py`:
+
+- **Two separate fields, deliberately.** `allowed_roots` is the
+  confinement list: a run's working folder, resolved through symlinks,
+  must sit inside one of them. `default_folder` is separate from the
+  list — it is where a run that names no folder lands, and the base a
+  relative folder is resolved against. Validation therefore requires
+  the default folder to sit inside one of the allowed roots; anywhere
+  else a folder-less run would be refused by the node's own policy.
+- **Defaults.** With no file stored, both fields are the user's home
+  folder. The settings surface says so ("home folder (default)")
+  instead of presenting the default as a choice the owner made.
+- **Owner surface.** `GET`/`PUT /api/executor/folders` (owner-only,
+  audited as `folders_changed`) and a Working folders section in the
+  this-machine panel (list, add, remove, default folder, save). The
+  hub cannot set a node's folders; there is no per-grant override.
+  Until this surface existed, `set_node_folders` had no production
+  caller and the file could only be edited by hand — a finding of the
+  live two-machine pairing run.
+- **Validation is the runtime's.** A change is validated the way the
+  runtime resolves folders — symlinks resolved (the resolved path is
+  what is stored, so what the owner sees is what the jail and sandbox
+  use), each folder a real directory or a creatable path (its nearest
+  existing ancestor a directory, matching how a not-yet-created
+  working folder resolves through its parent) — and it is
+  all-or-nothing: one invalid entry refuses the whole change and
+  nothing is stored. A change applies to the next request, never to a
+  run already going.
+
 ### Per-node run ceiling (built, slice 4)
 
 - Default **2 concurrent terminal runs per node**. The hub enforces its
