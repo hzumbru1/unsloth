@@ -479,7 +479,17 @@ _STUDIO_ROOT_ID_CACHE: str = _read_studio_install_id()
 
 def _studio_root_id() -> str:
     """Same-install discriminator for /api/health (cached at import). Empty when no installer token is
-    present."""
+    present. A backend-only install has no launcher to create the token, so while the cache is empty
+    each call asks the executor identity store to ensure one exists (it creates the file atomically
+    on first use); a malformed file keeps reporting "" rather than being overwritten."""
+    global _STUDIO_ROOT_ID_CACHE
+    if not _STUDIO_ROOT_ID_CACHE:
+        try:
+            from core.executor.identity import ensure_install_id
+
+            _STUDIO_ROOT_ID_CACHE = ensure_install_id()
+        except Exception:
+            pass
     return _STUDIO_ROOT_ID_CACHE
 
 

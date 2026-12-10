@@ -99,6 +99,19 @@ def _create_install_id() -> str:
     return token
 
 
+def ensure_install_id() -> str:
+    """This install's id, creating it first when no launcher has.
+
+    Returns ``""`` when the id file is malformed, mirroring the health
+    endpoint's semantics: a malformed id names nothing, and creating over it
+    could rename an install existing pairings already know.
+    """
+    try:
+        return _read_install_id()
+    except RuntimeError:
+        return ""
+
+
 def _private_dir() -> Path:
     directory = key_path().parent
     directory.mkdir(parents = True, exist_ok = True)

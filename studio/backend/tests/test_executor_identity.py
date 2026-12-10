@@ -142,3 +142,24 @@ def test_missing_install_id_is_created_once(tmp_studio_root):
     second = executor_identity.node_identity()
     assert second.install_id == first.install_id
     assert second.public_key_b64 == first.public_key_b64
+
+
+def test_ensure_install_id_creates_then_reports(tmp_studio_root):
+    path = tmp_studio_root / "share" / "studio_install_id"
+    path.unlink()
+
+    created = executor_identity.ensure_install_id()
+
+    assert len(created) == 64
+    assert path.read_text(encoding = "utf-8").strip() == created
+    # Once present, ensure is a plain read and agrees with node_identity().
+    assert executor_identity.ensure_install_id() == created
+    assert executor_identity.node_identity().install_id == created
+
+
+def test_ensure_install_id_reports_empty_for_malformed(tmp_studio_root):
+    path = tmp_studio_root / "share" / "studio_install_id"
+    path.write_text("not-an-install-id", encoding = "utf-8")
+
+    assert executor_identity.ensure_install_id() == ""
+    assert path.read_text(encoding = "utf-8") == "not-an-install-id"
