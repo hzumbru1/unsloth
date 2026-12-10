@@ -304,6 +304,9 @@ class ExecutorRunResponse(BaseModel):
     exit_code: int | None = None
     duration_ms: int | None = None
     truncated: bool = False
+    sandbox_level: str | None = None
+    sandbox_backend: str | None = None
+    os_isolated: bool | None = None
     created_at: int | None = None
     updated_at: int | None = None
     completed_at: int | None = None
@@ -1268,6 +1271,16 @@ def _resolve_tool_answer(connection: ChannelConnection, frame: dict) -> bool:
                     "timed_out": bool(frame.get("timed_out")),
                     "cancelled": bool(frame.get("cancelled")),
                     "frame": result_frame,
+                    # What confined the run, as the node reports it ran:
+                    # dispatch records this on the run, so it must cross
+                    # this seam or the record keeps only the level the
+                    # dispatch expected and never learns the backend or
+                    # whether the run was OS-isolated.
+                    "sandbox": (
+                        frame.get("sandbox")
+                        if isinstance(frame.get("sandbox"), dict)
+                        else None
+                    ),
                     "acknowledged": isinstance(request_id, str)
                     and request_id in connection.acked_request_ids,
                 }

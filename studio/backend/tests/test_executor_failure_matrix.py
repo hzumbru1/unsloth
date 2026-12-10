@@ -496,6 +496,59 @@ def test_answer_for_a_pending_dispatch_resolves_and_an_orphan_is_dropped(
     loop.close()
 
 
+def test_answer_carries_the_nodes_sandbox_report(tmp_studio_root):
+    """The node's tool_result carries a sandbox block (level, backend,
+    os_isolated); the resolved outcome must carry it too, or the run
+    record never learns what actually confined the run. A malformed
+    sandbox value is dropped to None, never passed through."""
+    from routes.executor import _resolve_tool_answer
+
+    _paired_node()
+    sock, connection = _register_channel()
+    loop = asyncio.new_event_loop()
+    future = loop.create_future()
+    connection.pending["req-sandboxed"] = future
+    resolved = _resolve_tool_answer(
+        connection,
+        {
+            "type": "tool_result",
+            "request_id": "req-sandboxed",
+            "status": "ok",
+            "exit_code": 0,
+            "output": "hi\n",
+            "duration_ms": 5,
+            "truncated": False,
+            "timed_out": False,
+            "cancelled": False,
+            "sandbox": {
+                "level": "low",
+                "backend": None,
+                "os_isolated": False,
+            },
+        },
+    )
+    assert resolved is True
+    assert future.result()["sandbox"] == {
+        "level": "low",
+        "backend": None,
+        "os_isolated": False,
+    }
+
+    future2 = loop.create_future()
+    connection.pending["req-unsandboxed"] = future2
+    assert _resolve_tool_answer(
+        connection,
+        {
+            "type": "tool_result",
+            "request_id": "req-unsandboxed",
+            "status": "ok",
+            "sandbox": "high",
+        },
+    ) is True
+    assert future2.result()["sandbox"] is None
+    loop.close()
+
+
 # ---------------------------------------------------------------------------
 # Target switch mid-run: the running run keeps its pinned node
 # ---------------------------------------------------------------------------
