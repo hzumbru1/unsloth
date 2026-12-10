@@ -245,6 +245,19 @@ class SandboxResponse(BaseModel):
     sandbox: dict
 
 
+class NodeFoldersPayload(BaseModel):
+    allowed_roots: list[str] = Field(..., max_length = 64)
+    default_folder: str = Field(..., max_length = 4096)
+
+
+class NodeFoldersResponse(BaseModel):
+    allowed_roots: list[str]
+    default_folder: str
+    # False when nothing is stored and the defaults (the home folder)
+    # are in effect, so the panel can say so.
+    configured: bool
+
+
 class FileTransferResponse(BaseModel):
     transfer_id: str
     status: str
@@ -2064,6 +2077,81 @@ def update_node_sandbox(
     return {
         "sandbox_level": get_node_sandbox_level(),
         "sandbox": node_sandbox_capability(),
+    }
+
+
+@router.get("/folders", response_model = NodeFoldersResponse)
+def read_node_folders(
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """This node's allowed working folders and its default folder.
+
+    The node's own policy; the hub cannot set it. The list returned
+    here is the list ``resolve_working_folder`` enforces on every run.
+    ``configured`` is false when no folders file is stored and the
+    defaults (the home folder) are in effect.
+    """
+    from core.executor.terminal import get_node_folders, node_folders_configured
+
+    folders = get_node_folders()
+    return {
+        "allowed_roots": folders["allowed_roots"],
+        "default_folder": folders["default_folder"],
+        "configured": node_folders_configured(),
+    }
+
+
+@router.put("/folders", response_model = NodeFoldersResponse)
+def update_node_folders(
+    payload: NodeFoldersPayload,
+    _current_subject: str = Depends(require_owner),
+    _ui_session: None = Depends(require_ui_session),
+):
+    """Set this node's allowed working folders and default folder.
+
+    Owner-only. Every folder is validated the way the runtime resolves
+    it — symlinks resolved, a real directory or a creatable path, and
+    the default folder inside one of the allowed roots — and the change
+    is all-or-nothing: an invalid entry refuses the whole change and
+    nothing is stored. Applies to the next request, never to a run
+    already going.
+    """
+    from core.executor.terminal import (
+        get_node_folders,
+        node_folders_configured,
+        set_node_folders,
+        validate_node_folders,
+    )
+
+    previous = get_node_folders()
+    try:
+        roots, default = validate_node_folders(
+            payload.allowed_roots, payload.default_folder
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from exc
+    saved = set_node_folders(roots, default)
+    if previous != saved:
+        try:
+            own_install_id = node_identity().install_id
+        except RuntimeError:
+            own_install_id = None
+        audit.record_event(
+            audit.EVENT_FOLDERS_CHANGED,
+            node_install_id = own_install_id,
+            actor = ACTOR_OWNER,
+            outcome = "changed",
+            detail = (
+                "This node's allowed working folders changed: "
+                f"roots {previous['allowed_roots']} -> {saved['allowed_roots']}, "
+                f"default {previous['default_folder']} -> {saved['default_folder']}."
+            ),
+        )
+    return {
+        "allowed_roots": saved["allowed_roots"],
+        "default_folder": saved["default_folder"],
+        "configured": node_folders_configured(),
     }
 
 

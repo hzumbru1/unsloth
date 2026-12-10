@@ -251,6 +251,80 @@ def set_node_folders(allowed_roots: list[str], default_folder: str) -> dict:
     return payload
 
 
+def node_folders_configured() -> bool:
+    """Whether folders.json stores an explicit configuration.
+
+    Without one, the effective folders are the defaults (the home
+    folder); the settings surface uses this to say so instead of
+    presenting the defaults as a choice the owner made.
+    """
+    try:
+        raw = node_folders_path().read_text(encoding = "utf-8")
+        payload = json.loads(raw)
+    except (OSError, TypeError, ValueError):
+        return False
+    return isinstance(payload, dict)
+
+
+def _validate_folder_path(value: object, label: str) -> Path:
+    """Resolve one folder path the way the runtime resolves it.
+
+    Symlinks are resolved (``Path.resolve``), so what is stored is the
+    real folder the jail and the sandbox confine runs to. The folder
+    must exist as a directory, or be creatable: its nearest existing
+    ancestor must be a directory, matching the runtime, which resolves
+    a not-yet-created working folder through its parent.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a folder path.")
+    resolved = Path(value).expanduser().resolve()
+    if resolved.exists():
+        if not resolved.is_dir():
+            raise ValueError(f"{label} {resolved} is not a folder.")
+        return resolved
+    ancestor = resolved.parent
+    while not ancestor.exists():
+        if ancestor.parent == ancestor:
+            raise ValueError(
+                f"{label} {resolved} cannot be created: no existing parent folder."
+            )
+        ancestor = ancestor.parent
+    if not ancestor.is_dir():
+        raise ValueError(
+            f"{label} {resolved} cannot be created: {ancestor} is not a folder."
+        )
+    return resolved
+
+
+def validate_node_folders(
+    allowed_roots: object, default_folder: object
+) -> tuple[list[str], str]:
+    """Validate a folders change before anything is stored.
+
+    Mirrors what :func:`resolve_working_folder` enforces at run time:
+    every allowed root is a real directory (or a creatable path), and
+    the default folder sits inside one of the allowed roots, because a
+    run that names no folder lands there and is refused anywhere else.
+    Returns the resolved ``(roots, default)`` to store; raises
+    ``ValueError`` with the reason so the caller can refuse the whole
+    change and store nothing.
+    """
+    if not isinstance(allowed_roots, list) or not allowed_roots:
+        raise ValueError("Allowed folders must name at least one folder.")
+    roots: list[str] = []
+    for root in allowed_roots:
+        resolved = str(_validate_folder_path(root, "Allowed folder"))
+        if resolved not in roots:
+            roots.append(resolved)
+    default = _validate_folder_path(default_folder, "Default folder")
+    if not any(_is_within(default, Path(root)) for root in roots):
+        raise ValueError(
+            f"Default folder {default} is outside the allowed folders; "
+            "it must sit inside one of them."
+        )
+    return roots, str(default)
+
+
 def _is_within(path: Path, root: Path) -> bool:
     try:
         path.relative_to(root)
