@@ -110,17 +110,35 @@ def test_identity_route_requires_a_session(tmp_studio_root):
 
 @pytest.mark.parametrize(
     "install_id",
-    [None, "", "   ", "A" * 64, "0" * 63, "0" * 65, "g" * 64, "0" * 32],
+    ["", "   ", "A" * 64, "0" * 63, "0" * 65, "g" * 64, "0" * 32],
 )
-def test_missing_or_malformed_install_id_raises(tmp_studio_root, install_id):
+def test_malformed_install_id_raises(tmp_studio_root, install_id):
     path = tmp_studio_root / "share" / "studio_install_id"
-    if install_id is None:
-        path.unlink()
-    else:
-        path.write_text(install_id, encoding = "utf-8")
+    path.write_text(install_id, encoding = "utf-8")
 
     with pytest.raises(RuntimeError, match = "install id"):
         executor_identity.node_identity()
 
-    # No identity is generated when the install cannot be named.
+    # No identity is generated when the install cannot be named, and the
+    # malformed file is left exactly as found.
     assert not executor_identity.key_path().exists()
+    assert path.read_text(encoding = "utf-8") == install_id
+
+
+def test_missing_install_id_is_created_once(tmp_studio_root):
+    path = tmp_studio_root / "share" / "studio_install_id"
+    path.unlink()
+
+    first = executor_identity.node_identity()
+
+    # A backend-only install has no launcher to create the id, so the first
+    # identity call creates it: 64 lowercase hex, stable from then on.
+    assert first.install_id != INSTALL_ID
+    assert len(first.install_id) == 64
+    assert path.read_text(encoding = "utf-8").strip() == first.install_id
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    second = executor_identity.node_identity()
+    assert second.install_id == first.install_id
+    assert second.public_key_b64 == first.public_key_b64

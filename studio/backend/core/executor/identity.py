@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,6 +40,11 @@ def _read_install_id() -> str:
     path = install_id_path()
     try:
         token = path.read_text(encoding = "utf-8").strip()
+    except FileNotFoundError:
+        # The desktop launcher normally creates this file, but a backend-only
+        # install (a headless hub or node) has no launcher: create the id here
+        # instead of making pairing impossible on such installs.
+        return _create_install_id()
     except (OSError, ValueError) as exc:
         raise RuntimeError(
             f"studio install id at {path} is missing or unreadable; "
@@ -49,6 +55,47 @@ def _read_install_id() -> str:
             f"studio install id at {path} is malformed; "
             "expected 64 lowercase hex characters"
         )
+    return token
+
+
+def _create_install_id() -> str:
+    """Create the install id atomically and exclusively; a concurrent creator wins once.
+
+    Only a *missing* id is created. A malformed existing file stays a hard
+    error in ``_read_install_id``: overwriting it could rename an install
+    that existing pairings already know by another id.
+    """
+    path = install_id_path()
+    path.parent.mkdir(parents = True, exist_ok = True)
+    token = secrets.token_hex(32)
+    try:
+        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        # Another creator (the launcher, or a racing backend start) won; use theirs.
+        try:
+            existing = path.read_text(encoding = "utf-8").strip()
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"studio install id at {path} is missing or unreadable; "
+                "expected 64 lowercase hex characters"
+            ) from exc
+        if not _INSTALL_ID_RE.fullmatch(existing):
+            raise RuntimeError(
+                f"studio install id at {path} is malformed; "
+                "expected 64 lowercase hex characters"
+            )
+        return existing
+    try:
+        with os.fdopen(descriptor, "w", encoding = "utf-8") as handle:
+            handle.write(token + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
     return token
 
 
@@ -142,8 +189,10 @@ def node_identity() -> NodeIdentity:
     """Load or create this install's identity.
 
     The private key is created only when absent, so repeated calls (and repeated
-    starts) return the same public key. A missing or malformed install id is a
-    hard error: pairing would otherwise bind to an identity nobody can name.
+    starts) return the same public key. The install id is normally created by
+    the desktop launcher; a backend-only install creates it on first use (see
+    ``_create_install_id``). A malformed install id is a hard error: pairing
+    would otherwise bind to an identity nobody can name.
     """
     install_id = _read_install_id()
     private_key = _read_private_key()
