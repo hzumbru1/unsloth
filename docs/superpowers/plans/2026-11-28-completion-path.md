@@ -68,6 +68,14 @@ produces a runnable app.
 
 ### A2. Real CSP behaviour
 
+**Status 2026-12-09: verified by substitute; the literal webview sequence
+is still open.** The live two-machine run (see the verification record,
+"Live two-machine run (2026-12-09)") compiled the native crate on a real
+Mac and ran its full test suite — 785 passed, 0 failed — including the
+`remote_profiles` mirror tests that decide which origins the launch CSP
+allows, and exercised hub origin verification live during pairing. What
+remains is the packaged-app sequence itself:
+
 With a packaged or debug build, add a hub over a tunnel and confirm:
 
 - the renderer can call the verified origin after the single allowed relaunch;
@@ -77,6 +85,18 @@ With a packaged or debug build, add a hub over a tunnel and confirm:
 This is the behaviour that frontend source assertions currently stand in for.
 
 ### A3. Two-machine live flow
+
+**Status 2026-12-09: done, at the API level.** Two Studio installs on two
+machines (Linux VM + Mac Mini over a tunnel), distinct install IDs, same
+`unsloth` owner, completed all five steps below; the full transcript is in
+the verification record ("Live two-machine run (2026-12-09)"). The desktop
+client role was played through the same HTTP calls the webview makes;
+profile-object and webview state remain covered by the frontend suites.
+The run also fixed three bugs a loopback smoke could not have caught
+(backend-only installs could not pair at all; health never reported their
+install id; live run records dropped the node's sandbox report) and
+exercised the executor end to end (pairing, channel, terminal, files,
+revoke, model-driven run).
 
 Two Studio installs on two machines, distinct install IDs, same `unsloth`
 owner, one exposed through Tailscale:

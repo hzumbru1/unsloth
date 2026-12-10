@@ -27,9 +27,13 @@ client, no discovery, no network installer):
   switches reset account-scoped state even when both hubs use the same
   `unsloth` owner name
 
-Remote mode is **plain model chat only** for now. Execution tools, MCP, RAG,
-skills, web search, provider-hosted execution, and computer use are stripped
-from remote requests and disabled with a visible notice.
+Remote mode is **plain model chat only** unless the chat is pinned to a
+paired executor node. Execution tools, MCP, RAG, skills, web search,
+provider-hosted execution, and computer use are stripped from remote
+requests and disabled with a visible notice; a pinned chat gets the
+terminal (and, where the node advertises it, computer use) on that node
+only, through the authenticated executor channel — see the executor
+design doc (`docs/superpowers/specs/2026-11-28-remote-executor-design.md`).
 
 The branch also carries the earlier mesh work: passive external-connection
 inventory, hub health endpoints, and verified managed Studio node registration.
@@ -50,21 +54,34 @@ Automated checks on the machine that built this branch:
 - an isolated two-backend smoke over loopback: profile sign-in, cross-hub
   session isolation, expired-session recovery, hub restart, and the
   external-vs-managed mesh distinction
+- **a live two-machine session (2026-12-09)**: two real installs (Linux VM
+  + Mac Mini) over a tunnel — sign-in, a real model chat, refresh
+  rotation and revocation, hub restart with session/thread/channel
+  recovery, cross-install isolation, and the full executor flow (pairing
+  with key pinning and one-time codes, terminal runs in the node's OS
+  sandbox, destructive Allow/Deny, file transfer, revoke, a model-driven
+  remote run). The native crate's full test suite also passed on the Mac
+  (785 tests). Full transcript:
+  `docs/superpowers/verification/2026-11-26-desktop-remote-pairing.md`,
+  "Live two-machine run (2026-12-09)".
 
 ## What is not verified
 
-- **No runtime native run.** The app compiles and its tests pass, but no webview
-  CSP was exercised against a live hub and no packaged desktop session was
-  started from the built binary.
-- **No two-machine session.** The live pairing flow has not been run between two
-  real computers over a tunnel.
-- The backend smoke used loopback only, with no model loaded, so no live chat
-  completion happened.
-- Cross-device terminal or computer execution is **not implemented**. That is
-  the next project slice, not this one.
+- **No packaged webview CSP run.** The native mirror logic is unit-tested
+  on real hardware and hub origin verification ran live during pairing,
+  but no packaged desktop session has driven a real webview through the
+  add-hub → relaunch → blocked-origin sequence (completion path A2).
+- **macOS Seatbelt confinement for node runs fails its live probe** in
+  the tested setup (`sandbox-exec` cannot exec the interpreter); the
+  system refuses the run rather than running it unsandboxed. Linux
+  (bubblewrap) confinement is verified live; Windows is unverified.
+- A screenshot from a paired Mac node reached the OS permission
+  boundary (Screen Recording not granted to the test process); no frame
+  was captured.
 
-Treat the security-sensitive native path as compiled and unit-tested but not
-runtime-verified: read it before trusting it.
+The executor (cross-device terminal and computer use) is implemented —
+see the executor design doc — and was exercised live in the 2026-12-09
+run above.
 
 ## Safety notes
 

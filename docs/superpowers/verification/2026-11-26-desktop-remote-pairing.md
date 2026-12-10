@@ -611,3 +611,184 @@ Not claimed:
   hub, so a lost response leaves a hub-side grant with no node-side counterpart.
   There is no reconciliation until the channel exists.
 - The panel's visual design was not reviewed in a running app.
+
+## Live two-machine run (2026-12-09) — completion path A2/A3
+
+The parked live test was run end to end between two real machines. This
+section is the recorded transcript the completion path asks for; per-item
+verdicts are stated plainly, including where a substitute check stands in
+for the packaged-desktop UI.
+
+### Topology
+
+- **Hub B:** Studio backend (this branch, `--api-only`) on Harrison's Mac
+  Mini (macOS 27, arm64), `127.0.0.1:18931`, isolated install home
+  `~/unsloth-pairing-test/hub-home`. Install id
+  `3fed2d4f049f8deb11cf12ae6bc6ce25e18c3ae4880563a5a537ac44b6a9a9aa`.
+- **Desktop/node A:** Studio backend (same branch, `--api-only`) on a
+  Linux VM, `127.0.0.1:18932`, isolated install home
+  `~/workspace/pairing-test/node-home`. Install id
+  `c369b48a81c165b55acacea57aec0fb42dd59ac0f93bf8b610c954b9d912a4f7`.
+  Distinct install ids, same `unsloth` owner name on both, as A3 requires.
+- **Network path:** the VM reaches the Mac over Tailscale (MagicDNS name
+  `harrisons-mac-mini` via the tailnet egress proxy); the Studio traffic
+  itself rode an SSH local forward (`-L 18931`) for VM→Mac traffic and a
+  reverse forward (`-R 18933`) when the Mac paired back as a node to the
+  VM hub. Adaptation, recorded: the design intends a user-managed
+  Tailscale or cloudflared tunnel; an SSH forward over the tailnet
+  connection is the same class of user-managed tunnel, and neither
+  endpoint needed a public listener — both backends bound loopback only.
+- The desktop client role was played at the HTTP API level (the same
+  calls the desktop webview makes). Profile objects, the native mirror,
+  and the webview itself are desktop-shell state; where an A3 step is
+  about that state, the verdict says so.
+
+### Bugs found by the live run, fixed in-slice
+
+1. **A backend-only install could never pair.** `node_identity()` required
+   `share/studio_install_id`, a file only the Tauri launcher creates, so a
+   headless hub or node hard-failed every identity/pairing call. Fixed:
+   a missing id is created atomically on first use (O_EXCL, `0600`,
+   concurrent creator wins); a malformed id remains a hard error
+   (`661dbedf7`).
+2. **`/api/health` never reported the id on such installs.** The health
+   `studio_root_id` was cached at import, so hub verification on the
+   pairing node always failed with "did not report a valid
+   studio_root_id" even after the identity existed. Fixed: while the
+   cached id is empty, the health path asks the identity store to ensure
+   the id exists (`dfc3abfeb`).
+3. **Run records lost the node's sandbox report.** The node sends
+   `sandbox {level, backend, os_isolated}` in its `tool_result`, but the
+   hub's `_resolve_tool_answer` rebuilt the outcome without it, so live
+   run records kept `sandbox_backend`/`os_isolated` NULL (only the
+   dispatch-expected level survived), and `ExecutorRunResponse` stripped
+   the fields from the runs API the frontend renders. Fixed: the outcome
+   carries the sandbox block through (non-dict drops to None) and the
+   response model exposes the three fields (`a3abcc5c1`). Verified live
+   after the fix: a Linux node run at `high` records
+   `bubblewrap`/`os_isolated: true`; a macOS node run at `low` records
+   `os_isolated: false`.
+
+### Findings (not fixed in-slice)
+
+- **macOS Seatbelt sandbox does not work yet for a node run this way.**
+  The live probe fails: `sandbox-exec` cannot exec the (uv-managed)
+  Python (`exit 71: execvp() ... Operation not permitted`). The system
+  failed closed exactly as designed — the hub refused the run with
+  `sandbox_unavailable` naming the probe failure, and nothing ran
+  unsandboxed. The owner-set level `low` then ran the same command under
+  the policy jail, recorded honestly as not OS-isolated. Diagnosing the
+  Seatbelt profile against arbitrary interpreter paths is follow-up
+  work; the slice-10 caveat "macOS unverified" now has a concrete
+  failure mode attached.
+- **Node folders have no product surface.** `set_node_folders` (the
+  `share/executor/folders.json` writer) has no caller outside tests:
+  no API route and no panel control, so a node owner cannot change the
+  allowed roots or default folder except by editing the file. The live
+  run did exactly that (owner editing the node's own config) to give a
+  pinned chat a confinable default folder.
+- **Refresh-token reuse grace is deliberate.** A rotated refresh token
+  stays exchangeable for 60 s (bounded, `REFRESH_REUSE_MAX = 8`) for
+  racing tabs; revocation (logout) kills it immediately. Observed live
+  and confirmed in `auth/storage.py`; not a defect.
+
+### A3 steps
+
+1. **Sign in from desktop A to hub B — verified live (API level).**
+   `POST /api/auth/login` from the VM to the Mac hub over the tunnel
+   returned owner access/refresh tokens. Cross-install isolation: hub
+   B's token is rejected (401) by install A and vice versa.
+2. **Chat, reload, restart, profile restoration — verified live with a
+   substitute for the desktop restart.** A real model chat completed
+   end to end: Qwen3.5-4B GGUF loaded on hub B (llama.cpp),
+   `POST /api/inference/chat/completions` from machine A answered
+   "pairing works". A pinned thread was created on hub B, was not
+   visible on install A (404), and survived a hub restart with its
+   executor pin intact. "Restart the desktop" was substituted by fresh
+   client processes re-authenticating and by refresh rotation; the
+   webview's own profile restoration remains covered by the frontend
+   suites, not by this run.
+3. **Expire/revoke the refresh token — verified live (API level).**
+   Rotation issues a new pair; logout revoked the refresh token and the
+   next `/api/auth/refresh` returned 401; re-login succeeded. The
+   desktop's "Use this computer" action is UI state and was not
+   exercised; install A's own backend stayed independently usable
+   throughout, which is the server-side fact that action relies on.
+4. **Restart the hub — verified live.** After a hub restart: the
+   pre-restart access token still authenticated (200), the pinned
+   thread and its durable runs were intact, the node's executor channel
+   reconnected on its own (backoff), and no backend process appeared on
+   machine A beyond its own node backend — no local backend was started,
+   adopted, or stopped by any hub action.
+5. **Switch between hub B and local, then between two hubs — verified
+   live at the server level.** The same client held independent
+   sessions on installs A and B; tokens, threads, and executor state
+   did not leak across (401/404 above). The account-state reset on
+   profile switch is frontend behaviour (A6 items, covered by the
+   frontend suites); the server-side isolation it depends on is what
+   this run proves.
+
+### Executor live checks (completion path C, exercised over the same pairing)
+
+- **Pairing:** wrong code refused ("The hub refused the pairing code.");
+  correct code paired, hub key pinned on the node and node key pinned on
+  the hub; the same code replayed was refused (single-use); the same
+  install id presenting a *different* public key was refused 409
+  (key pinning); re-pairing the same node after a revoke succeeded with
+  a fresh code.
+- **Channel:** node-initiated WebSocket connected after the executor
+  switch was enabled; hub reported the node `live: true`, protocol v1;
+  the channel reconnected unaided after restarts of either side.
+- **Terminal:** a hub-dispatched command ran on the VM node inside its
+  bubblewrap sandbox (`whoami` → the sandbox user) and returned output;
+  a blocked command (`rm`) was refused even with approval; a
+  destructive command was refused `destructive_denied` without an
+  approval bound to the request and ran with one (file contents checked
+  before/after); a write outside the working folder was refused
+  `jail_escape` and created nothing; every outcome appeared in the hub
+  audit log.
+- **Model-driven run:** in the pinned chat, the hub's model emitted the
+  terminal tool call, which executed on the node and the model reported
+  the node's own hostname back. The first attempt was refused
+  `sandbox_workdir_unsafe` (the node's default folder was its home,
+  which contains a nested host mount) — the fail-closed behaviour the
+  sandbox slice promised, with the reason in the audit log.
+- **Files:** upload hub→node and download node→hub completed with
+  matching SHA-256 end to end.
+- **Screenshot/computer:** the VM node is headless and answered visibly
+  ("no desktop session here (no DISPLAY)"). The Mac also paired back
+  as a node to the VM hub (reverse pairing over the reverse tunnel) and
+  advertised `screenshot`/`computer`; a screenshot request reached the
+  macOS backend, which reported that Screen Recording permission has
+  not been granted to the test process — the path works to the OS
+  permission boundary; no frame was captured, and no permission was
+  changed to force one.
+- **Revoke:** deleting the node on the hub closed the live channel on
+  both sides at once; a later tool request was refused as `revoked`
+  and target resolution reported `revoked`.
+
+### A2 (CSP) verdict
+
+**Verified by substitute; the literal webview sequence remains
+unverified.** On the Mac, the native crate compiled with the branch's
+code and `cargo test --no-fail-fast` in `studio/src-tauri` passed
+**785 tests, 0 failed** (rustc 1.100.1, macOS arm64), including the
+`remote_profiles` mirror tests (origin normalization, credential/path
+rejection, mirror sync semantics) — the logic that decides which
+origins the launch CSP allows. Hub origin verification was also
+exercised live during pairing (health + install-id match before any
+code was redeemed). What was not run: a packaged/debug Tauri app
+driving a real webview through the add-hub → relaunch → blocked
+unverified origin → remove-hub sequence. That needs a GUI-driven
+desktop session; it remains the one runtime gap, and no claim is made
+for it here.
+
+### What remains after this run
+
+- The A2 webview/CSP sequence in a packaged desktop app (above).
+- macOS Seatbelt confinement for node runs (finding above).
+- A product surface for node folders (finding above).
+- Windows sandbox verification on a real node (unchanged caveat).
+- The branch is otherwise runtime-verified for the pairing and
+  executor flows described here; upstreaming (completion path B) is
+  unblocked by this run except for the A2 desktop item.
