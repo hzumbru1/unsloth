@@ -62,6 +62,11 @@ type State = {
   nodes: PairedNode[];
   grants: PairedHub[];
   nodeLimit: number | null;
+  folders: {
+    allowedRoots: string[];
+    defaultFolder: string;
+    configured: boolean;
+  } | null;
   sandboxLevel: string | null;
   sandbox: {
     backend: string;
@@ -90,6 +95,7 @@ type Controller = {
   setGrantTier: (hubInstallId: string, tier: string) => Promise<void>;
   setNodeLimit: (maxConcurrentRuns: number) => Promise<void>;
   setSandboxLevel: (level: string) => Promise<void>;
+  setNodeFolders: (allowedRoots: string[], defaultFolder: string) => Promise<void>;
   loadAudit: (nodeInstallId?: string | null) => Promise<void>;
 };
 
@@ -214,6 +220,18 @@ function installId(seed: string): string {
   return seed.repeat(64).slice(0, 64);
 }
 
+function foldersBody(
+  allowedRoots = ["/home/tester"],
+  defaultFolder = "/home/tester",
+  configured = false,
+) {
+  return {
+    allowed_roots: allowedRoots,
+    default_folder: defaultFolder,
+    configured,
+  };
+}
+
 function sandboxBody(level = "high", available = true) {
   return {
     sandbox_level: level,
@@ -245,6 +263,16 @@ function viewProps(panel: PanelModule, overrides: Record<string, unknown> = {}) 
     hubUrl: "",
     code: "",
     nodeLimitDraft: "",
+    foldersDraft: [],
+    newFolderDraft: "",
+    defaultFolderDraft: "",
+    foldersConfigured: false,
+    onNewFolderChange: () => undefined,
+    onAddFolder: () => undefined,
+    onRemoveFolder: () => undefined,
+    onDefaultFolderChange: () => undefined,
+    onSaveFolders: () => undefined,
+    onSandboxLevelChange: () => undefined,
     onRoleChange: () => undefined,
     onGenerateCode: () => undefined,
     onRevokeNode: () => undefined,
@@ -381,6 +409,9 @@ test("the node view submits a hub URL and code, then lists and revokes the grant
     if (call.path === "/api/executor/grants" && call.method === "POST") return json(grant);
     if (call.path === "/api/executor/limits" && call.method === "GET") {
       return json({ max_concurrent_runs: 2 });
+    }
+    if (call.path === "/api/executor/folders" && call.method === "GET") {
+      return json(foldersBody());
     }
     if (call.path === "/api/executor/sandbox" && call.method === "GET") {
       return json(sandboxBody());
@@ -604,6 +635,9 @@ test("the node view changes a grant's tier and limit, and the main view shows a 
     }
     if (call.path === "/api/executor/limits" && call.method === "GET") {
       return json({ max_concurrent_runs: storedLimit });
+    }
+    if (call.path === "/api/executor/folders" && call.method === "GET") {
+      return json(foldersBody());
     }
     if (call.path === "/api/executor/sandbox" && call.method === "GET") {
       return json(sandboxBody(storedSandbox));
@@ -881,4 +915,128 @@ test("an empty audit log says so instead of rendering rows", () => {
   );
   assert.match(html, /Audit log/);
   assert.match(html, /No executor events recorded yet/);
+});
+
+test("the node view loads the working folders and saves a change with PUT", async () => {
+  const panel = loadPanel();
+  let stored = foldersBody(["/home/tester/work"], "/home/tester/work", true);
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/role") return json({ role: "node" });
+    if (call.path === "/api/executor/identity") {
+      return json({ install_id: installId("a"), public_key: "public", role: "node" });
+    }
+    if (call.path === "/api/executor/grants" && call.method === "GET") return json([]);
+    if (call.path === "/api/executor/limits" && call.method === "GET") {
+      return json({ max_concurrent_runs: 2 });
+    }
+    if (call.path === "/api/executor/folders" && call.method === "GET") {
+      return json(stored);
+    }
+    if (call.path === "/api/executor/folders" && call.method === "PUT") {
+      const body = call.body as { allowed_roots: string[]; default_folder: string };
+      stored = foldersBody(body.allowed_roots, body.default_folder, true);
+      return json(stored);
+    }
+    if (call.path === "/api/executor/sandbox" && call.method === "GET") {
+      return json(sandboxBody());
+    }
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = controllerFor(panel, wire.fetch);
+
+  await controller.load();
+  assert.deepEqual(controller.getState().folders, {
+    allowedRoots: ["/home/tester/work"],
+    defaultFolder: "/home/tester/work",
+    configured: true,
+  });
+
+  await controller.setNodeFolders(
+    ["/home/tester/work", " /home/tester/other "],
+    "/home/tester/other",
+  );
+  assert.deepEqual(controller.getState().folders, {
+    allowedRoots: ["/home/tester/work", "/home/tester/other"],
+    defaultFolder: "/home/tester/other",
+    configured: true,
+  });
+  const put = wire.calls.find(
+    (call) => call.path === "/api/executor/folders" && call.method === "PUT",
+  );
+  assert.deepEqual(put?.body, {
+    allowed_roots: ["/home/tester/work", "/home/tester/other"],
+    default_folder: "/home/tester/other",
+  });
+
+  await assert.rejects(controller.setNodeFolders([], "/home/tester"), /at least one/);
+  await assert.rejects(
+    controller.setNodeFolders(["/home/tester"], "  "),
+    /Name the default folder/,
+  );
+
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state: controller.getState(),
+        foldersDraft: ["/home/tester/work", "/home/tester/other"],
+        defaultFolderDraft: "/home/tester/other",
+        foldersConfigured: true,
+      }),
+    ),
+  );
+  assert.match(html, /Working folders/);
+  assert.match(html, /\/home\/tester\/work/);
+  assert.match(html, /Save folders/);
+  assert.doesNotMatch(html, /home folder \(default\)/);
+});
+
+test("a refused folders save surfaces the backend's reason", async () => {
+  const panel = loadPanel();
+  const wire = fakeFetch((call) => {
+    if (call.path === "/api/executor/folders" && call.method === "PUT") {
+      return json(
+        {
+          detail:
+            "Default folder /elsewhere is outside the allowed folders; it must sit inside one of them.",
+        },
+        400,
+      );
+    }
+    throw new Error(`unexpected ${call.method} ${call.path}`);
+  });
+  const controller = controllerFor(panel, wire.fetch);
+
+  await assert.rejects(
+    controller.setNodeFolders(["/home/tester/work"], "/elsewhere"),
+    /outside the allowed folders/,
+  );
+  assert.equal(controller.getState().folders, null);
+});
+
+test("the node view names the home-folder default when nothing is configured", () => {
+  const panel = loadPanel();
+  const state = {
+    ...panel.emptyExecutorMachineState(),
+    role: "node" as const,
+    folders: {
+      allowedRoots: ["/home/tester"],
+      defaultFolder: "/home/tester",
+      configured: false,
+    },
+  };
+  const html = renderToStaticMarkup(
+    createElement(
+      panel.ExecutorMachinePanelView as never,
+      viewProps(panel, {
+        state,
+        foldersDraft: ["/home/tester"],
+        defaultFolderDraft: "/home/tester",
+        foldersConfigured: false,
+      }),
+    ),
+  );
+  assert.match(html, /Working folders/);
+  assert.match(html, /home folder \(default\)/);
+  assert.match(html, /\/home\/tester/);
 });

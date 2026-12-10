@@ -169,6 +169,32 @@ export interface ExecutorPairingCode {
   expiresAt: number;
 }
 
+/** This node's allowed working folders, as the backend reports them. */
+export interface ExecutorNodeFolders {
+  allowedRoots: string[];
+  defaultFolder: string;
+  /** False when nothing is stored and the home-folder default applies. */
+  configured: boolean;
+}
+
+function asNodeFolders(value: unknown): ExecutorNodeFolders | null {
+  if (typeof value !== "object" || value === null) return null;
+  const body = value as Record<string, unknown>;
+  if (
+    !Array.isArray(body.allowed_roots) ||
+    !body.allowed_roots.every((root) => typeof root === "string")
+  ) {
+    return null;
+  }
+  if (typeof body.default_folder !== "string") return null;
+  if (typeof body.configured !== "boolean") return null;
+  return {
+    allowedRoots: [...(body.allowed_roots as string[])],
+    defaultFolder: body.default_folder,
+    configured: body.configured,
+  };
+}
+
 export interface ExecutorMachineState {
   role: ExecutorRole | null;
   installIdPrefix: string | null;
@@ -177,6 +203,8 @@ export interface ExecutorMachineState {
   grants: ExecutorGrant[];
   /** This node's own ceiling on simultaneous terminal runs, when known. */
   nodeLimit: number | null;
+  /** This node's allowed working folders, when known. */
+  folders: ExecutorNodeFolders | null;
   /** This node's OS-sandbox level for remote runs, when known. */
   sandboxLevel: ExecutorSandboxLevel | null;
   /** What this node's OS sandbox probe says it can actually do, when known. */
@@ -208,6 +236,8 @@ export interface ExecutorMachineController {
   setNodeLimit: (maxConcurrentRuns: number) => Promise<void>;
   /** Change this node's OS-sandbox level for remote runs. */
   setSandboxLevel: (level: ExecutorSandboxLevel) => Promise<void>;
+  /** Change this node's allowed working folders and default folder. */
+  setNodeFolders: (allowedRoots: string[], defaultFolder: string) => Promise<void>;
   /** Load the audit log, optionally for one node only. */
   loadAudit: (nodeInstallId?: string | null) => Promise<void>;
 }
@@ -231,6 +261,7 @@ export function emptyExecutorMachineState(): ExecutorMachineState {
     nodes: [],
     grants: [],
     nodeLimit: null,
+    folders: null,
     sandboxLevel: null,
     sandbox: null,
     audit: null,
@@ -246,6 +277,10 @@ function copyState(state: ExecutorMachineState): ExecutorMachineState {
     nodes: state.nodes.map((node) => ({ ...node })),
     grants: state.grants.map((grant) => ({ ...grant })),
     nodeLimit: state.nodeLimit,
+    folders:
+      state.folders === null
+        ? null
+        : { ...state.folders, allowedRoots: [...state.folders.allowedRoots] },
     sandboxLevel: state.sandboxLevel,
     sandbox: state.sandbox === null ? null : { ...state.sandbox },
     audit: state.audit === null ? null : state.audit.map((entry) => ({ ...entry })),
@@ -330,6 +365,14 @@ export function createExecutorMachineController(
     state = { ...state, nodeLimit: max_concurrent_runs };
   }
 
+  async function refreshFolders(): Promise<void> {
+    const response = await deps.fetch("/api/executor/folders");
+    if (!response.ok) throw actionFailure("Loading the working folders", response.status);
+    const folders = asNodeFolders(await readJson<unknown>(response));
+    if (folders === null) throw new Error("The backend returned unknown working folders.");
+    state = { ...state, folders };
+  }
+
   async function refreshSandbox(): Promise<void> {
     const response = await deps.fetch("/api/executor/sandbox");
     if (!response.ok) throw actionFailure("Loading the sandbox level", response.status);
@@ -390,6 +433,7 @@ export function createExecutorMachineController(
     else {
       await refreshGrants();
       await refreshNodeLimit();
+      await refreshFolders();
       await refreshSandbox();
     }
     await refreshAudit();
@@ -510,6 +554,40 @@ export function createExecutorMachineController(
     state = { ...state, nodeLimit: saved.max_concurrent_runs };
   }
 
+  async function setNodeFolders(
+    allowedRoots: string[],
+    defaultFolder: string,
+  ): Promise<void> {
+    if (targetIsRemote()) return;
+    const roots = allowedRoots
+      .map((root) => root.trim())
+      .filter((root) => root.length > 0);
+    if (roots.length === 0) throw new Error("Name at least one allowed folder.");
+    const trimmedDefault = defaultFolder.trim();
+    if (!trimmedDefault) throw new Error("Name the default folder.");
+    const response = await deps.fetch("/api/executor/folders", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allowed_roots: roots, default_folder: trimmedDefault }),
+    });
+    if (!response.ok) {
+      // The backend names the refused folder; surface its reason in the
+      // panel instead of a bare status.
+      let detail: string | null = null;
+      try {
+        const body = (await response.json()) as { detail?: unknown };
+        if (typeof body.detail === "string" && body.detail) detail = body.detail;
+      } catch {
+        // A non-JSON error body falls back to the status message below.
+      }
+      if (detail !== null) throw new Error(detail);
+      throw actionFailure("Saving the working folders", response.status);
+    }
+    const folders = asNodeFolders(await readJson<unknown>(response));
+    if (folders === null) throw new Error("The backend returned unknown working folders.");
+    state = { ...state, folders };
+  }
+
   async function setSandboxLevel(level: ExecutorSandboxLevel): Promise<void> {
     if (targetIsRemote()) return;
     if (!isExecutorSandboxLevel(level)) throw new Error("Unknown sandbox level.");
@@ -542,6 +620,7 @@ export function createExecutorMachineController(
     setGrantTier,
     setNodeLimit,
     setSandboxLevel,
+    setNodeFolders,
     loadAudit: (nodeInstallId?: string | null) => refreshAudit(nodeInstallId),
   };
 }
@@ -572,6 +651,15 @@ interface ExecutorMachinePanelViewProps {
   hubUrl: string;
   code: string;
   nodeLimitDraft: string;
+  foldersDraft: string[];
+  newFolderDraft: string;
+  defaultFolderDraft: string;
+  foldersConfigured: boolean;
+  onNewFolderChange: (value: string) => void;
+  onAddFolder: () => void;
+  onRemoveFolder: (index: number) => void;
+  onDefaultFolderChange: (value: string) => void;
+  onSaveFolders: () => void;
   onRoleChange: (role: ExecutorRole) => void;
   onGenerateCode: () => void;
   onRevokeNode: (installId: string) => void;
@@ -595,6 +683,15 @@ export function ExecutorMachinePanelView({
   hubUrl,
   code,
   nodeLimitDraft,
+  foldersDraft,
+  newFolderDraft,
+  defaultFolderDraft,
+  foldersConfigured,
+  onNewFolderChange,
+  onAddFolder,
+  onRemoveFolder,
+  onDefaultFolderChange,
+  onSaveFolders,
   onRoleChange,
   onGenerateCode,
   onRevokeNode,
@@ -837,6 +934,70 @@ export function ExecutorMachinePanelView({
               </div>
 
               <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="executor-folder-add">Working folders</Label>
+                  <span className="text-xs text-muted-foreground">
+                    Remote runs on this machine may only work inside these folders.
+                    {foldersConfigured
+                      ? ""
+                      : " Nothing is configured yet, so the home folder (default) is allowed."}
+                  </span>
+                </div>
+                {foldersDraft.length > 0 ? (
+                  <ul className="flex flex-col gap-1">
+                    {foldersDraft.map((folder, index) => (
+                      <li key={`${folder}-${index}`} className="flex items-center gap-2">
+                        <code className="min-w-0 flex-1 truncate rounded bg-muted px-2 py-1 font-mono text-xs text-foreground">
+                          {folder}
+                        </code>
+                        <Button
+                          variant="muted"
+                          size="sm"
+                          onClick={() => onRemoveFolder(index)}
+                          disabled={busy}
+                        >
+                          Remove
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    No folders listed. Add one below, then save.
+                  </p>
+                )}
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="executor-folder-add"
+                    value={newFolderDraft}
+                    onChange={(event) => onNewFolderChange(event.target.value)}
+                    placeholder="/home/you/projects"
+                  />
+                  <Button variant="muted" size="sm" onClick={onAddFolder} disabled={busy}>
+                    Add folder
+                  </Button>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="executor-default-folder">Default folder</Label>
+                  <Input
+                    id="executor-default-folder"
+                    value={defaultFolderDraft}
+                    onChange={(event) => onDefaultFolderChange(event.target.value)}
+                    placeholder="/home/you/projects"
+                  />
+                  <span className="text-xs text-muted-foreground">
+                    A run that does not name a folder starts here. It must sit inside
+                    one of the allowed folders.
+                  </span>
+                </div>
+                <div>
+                  <Button variant="dark" size="sm" onClick={onSaveFolders} disabled={busy}>
+                    Save folders
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
                 <h3 className="text-sm font-medium text-foreground">Paired hubs</h3>
                 {state.grants.length > 0 ? (
                   <ul className="flex flex-col gap-2">
@@ -982,6 +1143,15 @@ export function ExecutorMachinePanel({
   const [hubUrl, setHubUrl] = useState("");
   const [code, setCode] = useState("");
   const [nodeLimitDraft, setNodeLimitDraft] = useState("");
+  const [foldersDraft, setFoldersDraft] = useState<string[]>([]);
+  const [newFolderDraft, setNewFolderDraft] = useState("");
+  const [defaultFolderDraft, setDefaultFolderDraft] = useState("");
+
+  const syncDrafts = useCallback((next: ExecutorMachineState) => {
+    setNodeLimitDraft(next.nodeLimit === null ? "" : String(next.nodeLimit));
+    setFoldersDraft(next.folders ? [...next.folders.allowedRoots] : []);
+    setDefaultFolderDraft(next.folders ? next.folders.defaultFolder : "");
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -992,7 +1162,7 @@ export function ExecutorMachinePanel({
         if (!cancelled) {
           const loaded = active.getState();
           setState(loaded);
-          setNodeLimitDraft(loaded.nodeLimit === null ? "" : String(loaded.nodeLimit));
+          syncDrafts(loaded);
         }
       } catch (cause) {
         if (!cancelled) {
@@ -1005,7 +1175,7 @@ export function ExecutorMachinePanel({
     return () => {
       cancelled = true;
     };
-  }, [active]);
+  }, [active, syncDrafts]);
 
   const run = useCallback(
     (action: () => unknown | Promise<unknown>) => {
@@ -1016,7 +1186,7 @@ export function ExecutorMachinePanel({
           await action();
           const next = active.getState();
           setState(next);
-          setNodeLimitDraft(next.nodeLimit === null ? "" : String(next.nodeLimit));
+          syncDrafts(next);
         } catch (cause) {
           setError(cause instanceof Error ? cause.message : String(cause));
         } finally {
@@ -1024,7 +1194,7 @@ export function ExecutorMachinePanel({
         }
       })();
     },
-    [active],
+    [active, syncDrafts],
   );
 
   return (
@@ -1036,6 +1206,26 @@ export function ExecutorMachinePanel({
       hubUrl={hubUrl}
       code={code}
       nodeLimitDraft={nodeLimitDraft}
+      foldersDraft={foldersDraft}
+      newFolderDraft={newFolderDraft}
+      defaultFolderDraft={defaultFolderDraft}
+      foldersConfigured={state.folders?.configured ?? false}
+      onNewFolderChange={setNewFolderDraft}
+      onAddFolder={() => {
+        const value = newFolderDraft.trim();
+        if (!value) return;
+        setFoldersDraft((current) =>
+          current.includes(value) ? current : [...current, value],
+        );
+        setNewFolderDraft("");
+      }}
+      onRemoveFolder={(index) =>
+        setFoldersDraft((current) => current.filter((_, i) => i !== index))
+      }
+      onDefaultFolderChange={setDefaultFolderDraft}
+      onSaveFolders={() =>
+        run(() => active.setNodeFolders(foldersDraft, defaultFolderDraft))
+      }
       onRoleChange={(role) => run(() => active.setRole(role))}
       onGenerateCode={() => run(() => active.generatePairingCode())}
       onRevokeNode={(installId) => run(() => active.revokeNode(installId))}
